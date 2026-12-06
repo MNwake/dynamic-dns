@@ -1,0 +1,32 @@
+[Unit]
+Description=Koester Ventures Dynamic DNS Service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_GROUP__
+
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=__INSTALL_DIR__/.env
+
+ExecStart=__INSTALL_DIR__/.venv/bin/python -u __INSTALL_DIR__/main.py
+
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dynamic-dns
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
