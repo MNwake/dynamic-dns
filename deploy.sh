@@ -123,6 +123,42 @@ else
 fi
 
 # ==========================================
+# Health endpoint configuration (optional)
+# ==========================================
+
+log "Preparing remote health config directory"
+
+ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" <<'REMOTE'
+
+set -euo pipefail
+
+REMOTE_DIR="$1"
+mkdir -p "$REMOTE_DIR/config"
+
+REMOTE
+
+if [[ -f "config/endpoints.json" ]]; then
+
+    if ssh "$REMOTE_HOST" "test -f '$REMOTE_DIR/config/endpoints.json'"; then
+
+        log "Preserving existing remote health endpoints config"
+
+    else
+
+        log "Transferring initial health endpoints configuration"
+
+        scp "config/endpoints.json" \
+            "$REMOTE_HOST:$REMOTE_DIR/config/endpoints.json"
+
+    fi
+
+else
+
+    log "No local config/endpoints.json; remote may run DNS-only"
+
+fi
+
+# ==========================================
 # Install application and service
 # ==========================================
 

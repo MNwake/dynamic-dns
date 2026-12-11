@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Private production health endpoints (use endpoints.example.json)
+config/endpoints.json
+
 # Virtual environment
 .venv/
 venv/
