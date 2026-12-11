@@ -47,8 +47,9 @@ class MonitoringSettings:
     notify_on_cert_renewal: bool = True
     report: ReportPrefs = field(default_factory=ReportPrefs)
     retention: RetentionPrefs = field(default_factory=RetentionPrefs)
-    ssl_check_interval: int = 3600
+    ssl_check_interval: int = 43200  # 12 hours
     systemd_check_interval: int = 60
+    systemd_failure_threshold: int = 1
     notification_worker_interval: int = 15
     cleanup_interval: int = 3600
 
@@ -146,11 +147,16 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         report=report,
         retention=retention,
         ssl_check_interval=_as_int(
-            raw.get("ssl_check_interval", 3600), "ssl_check_interval", minimum=1
+            raw.get("ssl_check_interval", 43200), "ssl_check_interval", minimum=1
         ),
         systemd_check_interval=_as_int(
             raw.get("systemd_check_interval", 60),
             "systemd_check_interval",
+            minimum=1,
+        ),
+        systemd_failure_threshold=_as_int(
+            raw.get("systemd_failure_threshold", 1),
+            "systemd_failure_threshold",
             minimum=1,
         ),
         notification_worker_interval=_as_int(

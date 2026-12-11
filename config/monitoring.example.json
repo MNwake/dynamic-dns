@@ -20,8 +20,9 @@
     "health_checks_days": 7,
     "incidents_days": null
   },
-  "ssl_check_interval": 3600,
+  "ssl_check_interval": 43200,
   "systemd_check_interval": 60,
+  "systemd_failure_threshold": 1,
   "notification_worker_interval": 15,
   "cleanup_interval": 3600
 }

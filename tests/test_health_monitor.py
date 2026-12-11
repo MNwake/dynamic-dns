@@ -97,7 +97,7 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(endpoint.recovery_threshold, 2)
         self.assertEqual(endpoint.max_response_time_ms, 1500.0)
         self.assertEqual(parsed.additional_certificates[0].host, "mail.example.com")
-        self.assertEqual(parsed.systemd_services, ["nginx.service"])
+        self.assertEqual(parsed.systemd_services[0].unit, "nginx.service")
 
     def test_rejects_duplicate_ids(self):
         with self.assertRaises(ConfigValidationError):

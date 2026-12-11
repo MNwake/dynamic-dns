@@ -150,6 +150,18 @@ class Application:
         )
 
     def _on_ip_change(self, old_ip: str, new_ip: str) -> None:
+        if self.storage is not None:
+            try:
+                from datetime import datetime, timezone
+
+                self.storage.set_meta("last_public_ip", new_ip)
+                self.storage.set_meta(
+                    "last_ip_change_at",
+                    datetime.now(timezone.utc).isoformat(),
+                )
+                self.storage.set_meta("previous_public_ip", old_ip)
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed persisting IP change meta: %s", error)
         if self.notification_service is not None:
             self.notification_service.notify_ip_change(old_ip, new_ip)
 
@@ -235,6 +247,7 @@ class Application:
         self.systemd_monitor = SystemdMonitorService(
             storage=self.storage,
             event_callback=self._on_systemd_event,
+            default_failure_threshold=self.settings.systemd_failure_threshold,
         )
         if self.health_monitor is not None:
             self.systemd_monitor.set_units(self.health_monitor.systemd_services)
@@ -246,6 +259,13 @@ class Application:
     def run_dynamic_dns(self):
         try:
             self.dynamic_dns.check_and_update()
+            if self.storage is not None:
+                try:
+                    # Persist current IP even when unchanged for daily reports.
+                    public_ip = self.dynamic_dns.get_public_ip()
+                    self.storage.set_meta("last_public_ip", public_ip)
+                except Exception as error:  # noqa: BLE001
+                    logger.debug("Could not refresh stored public IP: %s", error)
         except Exception as error:
             logger.error("DDNS check failed: %s", error)
 
@@ -317,6 +337,10 @@ class Application:
                         )
                         self.certificate_monitor.notify_on_renewal = (
                             self.settings.notify_on_cert_renewal
+                        )
+                    if self.systemd_monitor is not None:
+                        self.systemd_monitor.default_failure_threshold = (
+                            self.settings.systemd_failure_threshold
                         )
             except Exception as error:
                 logger.error("Monitoring settings reload failed: %s", error)
@@ -419,16 +443,18 @@ class Application:
 
         def worker():
             try:
-                deleted_checks = self.storage.cleanup_old_health_checks(
-                    self.settings.retention.health_checks_days
-                )
+                days = self.settings.retention.health_checks_days
+                deleted_checks = self.storage.cleanup_old_health_checks(days)
+                deleted_systemd = self.storage.cleanup_old_systemd_checks(days)
                 deleted_incidents = self.storage.cleanup_old_incidents(
                     self.settings.retention.incidents_days
                 )
-                if deleted_checks or deleted_incidents:
+                if deleted_checks or deleted_systemd or deleted_incidents:
                     logger.info(
-                        "Retention cleanup removed checks=%s incidents=%s",
+                        "Retention cleanup removed health_checks=%s "
+                        "systemd_checks=%s incidents=%s",
                         deleted_checks,
+                        deleted_systemd,
                         deleted_incidents,
                     )
             except Exception as error:  # noqa: BLE001

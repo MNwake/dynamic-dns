@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _utc_now() -> datetime:
@@ -246,18 +246,135 @@ class SQLiteStorage:
                     unit_name TEXT PRIMARY KEY,
                     active_state TEXT,
                     sub_state TEXT,
+                    load_state TEXT,
+                    unit_file_state TEXT,
+                    classification TEXT,
                     is_failed INTEGER NOT NULL DEFAULT 0,
+                    consecutive_unhealthy INTEGER NOT NULL DEFAULT 0,
+                    active_incident_id INTEGER,
                     last_checked_at TEXT,
                     failure_started_at TEXT
                 )
                 """
             )
             cur.execute(
-                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)",
+                """
+                CREATE TABLE IF NOT EXISTS systemd_checks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    unit_name TEXT NOT NULL,
+                    healthy INTEGER NOT NULL,
+                    classification TEXT,
+                    active_state TEXT,
+                    sub_state TEXT,
+                    load_state TEXT,
+                    unit_file_state TEXT,
+                    checked_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_systemd_checks_time
+                ON systemd_checks(checked_at)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS systemd_incidents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    unit_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    failure_type TEXT,
+                    failure_count INTEGER NOT NULL DEFAULT 1,
+                    first_error TEXT,
+                    last_error TEXT,
+                    close_reason TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_systemd_incidents_status
+                ON systemd_incidents(unit_name, status)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_endpoint_aggregates (
+                    report_day TEXT NOT NULL,
+                    endpoint_id TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    checks INTEGER NOT NULL,
+                    successes INTEGER NOT NULL,
+                    failures INTEGER NOT NULL,
+                    downtime_seconds REAL NOT NULL,
+                    monitoring_gap_seconds REAL NOT NULL,
+                    avg_response_time_ms REAL,
+                    p95_response_time_ms REAL,
+                    estimated_availability_pct REAL,
+                    payload_json TEXT,
+                    PRIMARY KEY(report_day, endpoint_id, timezone)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_systemd_aggregates (
+                    report_day TEXT NOT NULL,
+                    unit_name TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    checks INTEGER NOT NULL,
+                    unhealthy_checks INTEGER NOT NULL,
+                    downtime_seconds REAL NOT NULL,
+                    payload_json TEXT,
+                    PRIMARY KEY(report_day, unit_name, timezone)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._ensure_column(
+                cur, "systemd_service_state", "load_state", "TEXT"
+            )
+            self._ensure_column(
+                cur, "systemd_service_state", "unit_file_state", "TEXT"
+            )
+            self._ensure_column(
+                cur, "systemd_service_state", "classification", "TEXT"
+            )
+            self._ensure_column(
+                cur,
+                "systemd_service_state",
+                "consecutive_unhealthy",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            self._ensure_column(
+                cur, "systemd_service_state", "active_incident_id", "INTEGER"
+            )
+            cur.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
                 ("version", str(SCHEMA_VERSION)),
             )
             cur.execute("COMMIT")
         logger.info("SQLite storage ready at %s", self.db_path)
+
+    @staticmethod
+    def _ensure_column(
+        cur: sqlite3.Cursor, table: str, column: str, ddl_type: str
+    ) -> None:
+        cur.execute(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in cur.fetchall()}
+        if column not in existing:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
 
     # ----- endpoints / health -----
 
@@ -832,6 +949,13 @@ class SQLiteStorage:
             )
             return cur.fetchone()
 
+    def list_systemd_states(self) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM systemd_service_state ORDER BY unit_name"
+            )
+            return list(cur.fetchall())
+
     def save_systemd_state(
         self,
         unit_name: str,
@@ -839,18 +963,40 @@ class SQLiteStorage:
         sub_state: str,
         is_failed: bool,
         failure_started_at: Optional[datetime],
+        load_state: Optional[str] = None,
+        unit_file_state: Optional[str] = None,
+        classification: Optional[str] = None,
+        active_incident_id: Optional[int] = None,
+        consecutive_unhealthy: int = 0,
     ) -> None:
         with self._cursor() as cur:
+            previous = None
+            cur.execute(
+                "SELECT failure_started_at FROM systemd_service_state WHERE unit_name = ?",
+                (unit_name,),
+            )
+            previous = cur.fetchone()
+            started = _iso(failure_started_at)
+            if is_failed and started is None and previous and previous["failure_started_at"]:
+                started = previous["failure_started_at"]
+            if not is_failed:
+                started = None
             cur.execute(
                 """
                 INSERT INTO systemd_service_state(
-                    unit_name, active_state, sub_state, is_failed,
-                    last_checked_at, failure_started_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    unit_name, active_state, sub_state, load_state, unit_file_state,
+                    classification, is_failed, consecutive_unhealthy,
+                    active_incident_id, last_checked_at, failure_started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(unit_name) DO UPDATE SET
                     active_state=excluded.active_state,
                     sub_state=excluded.sub_state,
+                    load_state=excluded.load_state,
+                    unit_file_state=excluded.unit_file_state,
+                    classification=excluded.classification,
                     is_failed=excluded.is_failed,
+                    consecutive_unhealthy=excluded.consecutive_unhealthy,
+                    active_incident_id=excluded.active_incident_id,
                     last_checked_at=excluded.last_checked_at,
                     failure_started_at=excluded.failure_started_at
                 """,
@@ -858,11 +1004,260 @@ class SQLiteStorage:
                     unit_name,
                     active_state,
                     sub_state,
+                    load_state,
+                    unit_file_state,
+                    classification,
                     1 if is_failed else 0,
+                    consecutive_unhealthy,
+                    active_incident_id,
                     _iso(_utc_now()),
-                    _iso(failure_started_at),
+                    started,
                 ),
             )
+
+    def record_systemd_check(
+        self,
+        *,
+        unit_name: str,
+        healthy: bool,
+        classification: str,
+        active_state: str,
+        sub_state: str,
+        load_state: str,
+        unit_file_state: str,
+        checked_at: datetime,
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO systemd_checks(
+                    unit_name, healthy, classification, active_state, sub_state,
+                    load_state, unit_file_state, checked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    unit_name,
+                    1 if healthy else 0,
+                    classification,
+                    active_state,
+                    sub_state,
+                    load_state,
+                    unit_file_state,
+                    _iso(checked_at),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_systemd_checks(
+        self, start: datetime, end: datetime, unit_name: Optional[str] = None
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            if unit_name is None:
+                cur.execute(
+                    """
+                    SELECT * FROM systemd_checks
+                    WHERE checked_at >= ? AND checked_at < ?
+                    ORDER BY checked_at ASC
+                    """,
+                    (_iso(start), _iso(end)),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM systemd_checks
+                    WHERE unit_name = ? AND checked_at >= ? AND checked_at < ?
+                    ORDER BY checked_at ASC
+                    """,
+                    (unit_name, _iso(start), _iso(end)),
+                )
+            return list(cur.fetchall())
+
+    def open_systemd_incident(
+        self,
+        unit_name: str,
+        started_at: datetime,
+        failure_type: Optional[str],
+        error_message: Optional[str],
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM systemd_incidents
+                WHERE unit_name = ? AND status = 'active'
+                LIMIT 1
+                """,
+                (unit_name,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                return int(existing["id"])
+            cur.execute(
+                """
+                INSERT INTO systemd_incidents(
+                    unit_name, status, started_at, failure_type,
+                    failure_count, first_error, last_error
+                ) VALUES (?, 'active', ?, ?, 1, ?, ?)
+                """,
+                (
+                    unit_name,
+                    _iso(started_at),
+                    failure_type,
+                    error_message,
+                    error_message,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def update_systemd_incident(
+        self,
+        incident_id: int,
+        *,
+        failure_count: Optional[int] = None,
+        failure_type: Optional[str] = None,
+        last_error: Optional[str] = None,
+    ) -> None:
+        fields: list[str] = []
+        values: list[Any] = []
+        if failure_count is not None:
+            fields.append("failure_count = ?")
+            values.append(failure_count)
+        if failure_type is not None:
+            fields.append("failure_type = ?")
+            values.append(failure_type)
+        if last_error is not None:
+            fields.append("last_error = ?")
+            values.append(last_error)
+        if not fields:
+            return
+        values.append(incident_id)
+        with self._cursor() as cur:
+            cur.execute(
+                f"UPDATE systemd_incidents SET {', '.join(fields)} WHERE id = ?",
+                tuple(values),
+            )
+
+    def close_systemd_incident(
+        self, incident_id: int, ended_at: datetime, close_reason: str
+    ) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE systemd_incidents
+                SET status = ?, ended_at = ?, close_reason = ?
+                WHERE id = ? AND status = 'active'
+                """,
+                (close_reason, _iso(ended_at), close_reason, incident_id),
+            )
+
+    def get_systemd_incidents_overlapping(
+        self, start: datetime, end: datetime
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM systemd_incidents
+                WHERE started_at < ?
+                  AND (ended_at IS NULL OR ended_at > ?)
+                ORDER BY started_at ASC
+                """,
+                (_iso(end), _iso(start)),
+            )
+            return list(cur.fetchall())
+
+    # ----- daily aggregates / meta -----
+
+    def save_daily_endpoint_aggregates(
+        self,
+        report_day: str,
+        timezone_name: str,
+        rows: list[dict[str, Any]],
+    ) -> None:
+        with self._cursor() as cur:
+            for row in rows:
+                cur.execute(
+                    """
+                    INSERT INTO daily_endpoint_aggregates(
+                        report_day, endpoint_id, timezone, checks, successes,
+                        failures, downtime_seconds, monitoring_gap_seconds,
+                        avg_response_time_ms, p95_response_time_ms,
+                        estimated_availability_pct, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(report_day, endpoint_id, timezone) DO UPDATE SET
+                        checks=excluded.checks,
+                        successes=excluded.successes,
+                        failures=excluded.failures,
+                        downtime_seconds=excluded.downtime_seconds,
+                        monitoring_gap_seconds=excluded.monitoring_gap_seconds,
+                        avg_response_time_ms=excluded.avg_response_time_ms,
+                        p95_response_time_ms=excluded.p95_response_time_ms,
+                        estimated_availability_pct=excluded.estimated_availability_pct,
+                        payload_json=excluded.payload_json
+                    """,
+                    (
+                        report_day,
+                        row["endpoint_id"],
+                        timezone_name,
+                        row["checks"],
+                        row["successes"],
+                        row["failures"],
+                        row["downtime_seconds"],
+                        row["monitoring_gap_seconds"],
+                        row.get("avg_response_time_ms"),
+                        row.get("p95_response_time_ms"),
+                        row.get("estimated_availability_pct"),
+                        json.dumps(row),
+                    ),
+                )
+
+    def save_daily_systemd_aggregates(
+        self,
+        report_day: str,
+        timezone_name: str,
+        rows: list[dict[str, Any]],
+    ) -> None:
+        with self._cursor() as cur:
+            for row in rows:
+                cur.execute(
+                    """
+                    INSERT INTO daily_systemd_aggregates(
+                        report_day, unit_name, timezone, checks,
+                        unhealthy_checks, downtime_seconds, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(report_day, unit_name, timezone) DO UPDATE SET
+                        checks=excluded.checks,
+                        unhealthy_checks=excluded.unhealthy_checks,
+                        downtime_seconds=excluded.downtime_seconds,
+                        payload_json=excluded.payload_json
+                    """,
+                    (
+                        report_day,
+                        row["unit_name"],
+                        timezone_name,
+                        row["checks"],
+                        row["unhealthy_checks"],
+                        row["downtime_seconds"],
+                        json.dumps(row),
+                    ),
+                )
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO app_meta(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value=excluded.value,
+                    updated_at=excluded.updated_at
+                """,
+                (key, value, _iso(_utc_now())),
+            )
+
+    def get_meta(self, key: str) -> Optional[str]:
+        with self._cursor() as cur:
+            cur.execute("SELECT value FROM app_meta WHERE key = ?", (key,))
+            row = cur.fetchone()
+            return None if row is None else str(row["value"])
 
     # ----- retention -----
 
@@ -875,6 +1270,19 @@ class SQLiteStorage:
         with self._cursor() as cur:
             cur.execute(
                 "DELETE FROM health_checks WHERE checked_at < ?",
+                (_iso(cutoff),),
+            )
+            return cur.rowcount
+
+    def cleanup_old_systemd_checks(
+        self, retention_days: int, now: Optional[datetime] = None
+    ) -> int:
+        if retention_days <= 0:
+            return 0
+        cutoff = (now or _utc_now()) - timedelta(days=retention_days)
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM systemd_checks WHERE checked_at < ?",
                 (_iso(cutoff),),
             )
             return cur.rowcount
@@ -897,4 +1305,14 @@ class SQLiteStorage:
                 """,
                 (_iso(cutoff),),
             )
-            return cur.rowcount
+            deleted = cur.rowcount
+            cur.execute(
+                """
+                DELETE FROM systemd_incidents
+                WHERE status != 'active'
+                  AND ended_at IS NOT NULL
+                  AND ended_at < ?
+                """,
+                (_iso(cutoff),),
+            )
+            return deleted + cur.rowcount

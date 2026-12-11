@@ -207,7 +207,7 @@ class CertificateTarget:
 class EndpointsConfig:
     endpoints: list[Endpoint]
     additional_certificates: list[CertificateTarget]
-    systemd_services: list[str]
+    systemd_services: list[Any]  # SystemdUnitConfig list
 
 
 class ConfigValidationError(ValueError):
@@ -411,16 +411,59 @@ def validate_and_parse_config(raw: Any) -> EndpointsConfig:
             CertificateTarget(host=host.strip(), port=port, source="additional")
         )
 
-    systemd_services: list[str] = []
+    from services.systemd_monitor import SystemdUnitConfig
+
+    systemd_services: list[SystemdUnitConfig] = []
     units = raw.get("systemd_services") or []
     if not isinstance(units, list):
         raise ConfigValidationError("systemd_services must be a list")
     for index, item in enumerate(units):
-        if not isinstance(item, str) or not item.strip():
+        prefix = f"systemd_services[{index}]"
+        if isinstance(item, str):
+            if not item.strip():
+                raise ConfigValidationError(f"{prefix} must be a non-empty string")
+            systemd_services.append(SystemdUnitConfig(unit=item.strip()))
+            continue
+        if not isinstance(item, dict):
             raise ConfigValidationError(
-                f"systemd_services[{index}] must be a non-empty string"
+                f"{prefix} must be a string or object"
             )
-        systemd_services.append(item.strip())
+        unit_name = item.get("unit") or item.get("name")
+        if not isinstance(unit_name, str) or not unit_name.strip():
+            raise ConfigValidationError(f"{prefix}.unit must be a non-empty string")
+        expected = item.get("expected_active_states", ["active"])
+        if not isinstance(expected, list) or not expected:
+            raise ConfigValidationError(
+                f"{prefix}.expected_active_states must be a non-empty list"
+            )
+        if any(not isinstance(state, str) for state in expected):
+            raise ConfigValidationError(
+                f"{prefix}.expected_active_states must be strings"
+            )
+        failure_threshold = item.get("failure_threshold", 1)
+        if (
+            isinstance(failure_threshold, bool)
+            or not isinstance(failure_threshold, int)
+            or failure_threshold <= 0
+        ):
+            raise ConfigValidationError(
+                f"{prefix}.failure_threshold must be a positive integer"
+            )
+        systemd_services.append(
+            SystemdUnitConfig(
+                unit=unit_name.strip(),
+                expected_active_states=tuple(expected),
+                allow_inactive_if_disabled=_as_bool(
+                    item.get("allow_inactive_if_disabled", False),
+                    f"{prefix}.allow_inactive_if_disabled",
+                ),
+                failure_threshold=failure_threshold,
+                notifications_enabled=_as_bool(
+                    item.get("notifications_enabled", True),
+                    f"{prefix}.notifications_enabled",
+                ),
+            )
+        )
 
     return EndpointsConfig(
         endpoints=endpoints,

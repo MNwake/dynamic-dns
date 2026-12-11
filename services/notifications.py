@@ -76,7 +76,9 @@ def load_smtp_config_from_env() -> Optional[SmtpConfig]:
         use_ssl=use_ssl,
         use_starttls=use_starttls,
         from_address=from_address,
-        from_name=os.getenv("EMAIL_FROM_NAME", "Dynamic DNS Monitor").strip(),
+        from_name=os.getenv(
+            "EMAIL_FROM_NAME", "Koester Ventures Infrastructure"
+        ).strip(),
         recipients=recipients,
     )
 
@@ -200,17 +202,21 @@ class NotificationService:
     def handle_systemd_event(self, event: SystemdEvent) -> None:
         if not self.settings.notifications.systemd_alerts:
             return
+        if not event.notifications_enabled:
+            return
         ntype = "systemd_fail" if event.event_type == "fail" else "systemd_recover"
         subject = f"[SYSTEMD] {event.unit_name} {event.event_type}"
         text = (
             f"{event.message}\n"
+            f"Classification={getattr(event, 'classification', 'n/a')}\n"
             f"ActiveState={event.active_state}\n"
             f"SubState={event.sub_state}\n"
+            f"LoadState={getattr(event, 'load_state', 'n/a')}\n"
+            f"UnitFileState={getattr(event, 'unit_file_state', 'n/a')}\n"
+            f"Incident={getattr(event, 'incident_id', None)}\n"
         )
-        dedupe = f"systemd:{event.event_type}:{event.unit_name}"
-        # Recover/fail can recur; include active/sub for uniqueness on recover
-        if event.event_type == "recover":
-            dedupe = f"{dedupe}:{event.active_state}:{event.sub_state}"
+        incident_key = event.incident_id or "none"
+        dedupe = f"systemd:{event.event_type}:{event.unit_name}:{incident_key}"
         self.enqueue(
             dedupe_key=dedupe,
             notification_type=ntype,

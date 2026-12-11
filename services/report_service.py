@@ -248,7 +248,55 @@ class ReportService:
                 }
             )
 
-        return {
+        systemd_checks = self.storage.get_systemd_checks(
+            window.start_utc, window.end_utc
+        )
+        systemd_incidents = self.storage.get_systemd_incidents_overlapping(
+            window.start_utc, window.end_utc
+        )
+        unit_names = sorted(
+            {row["unit_name"] for row in systemd_checks}
+            | {row["unit_name"] for row in systemd_incidents}
+        )
+        systemd_rows: list[dict[str, Any]] = []
+        for unit_name in unit_names:
+            unit_checks = [
+                row for row in systemd_checks if row["unit_name"] == unit_name
+            ]
+            unit_incidents = [
+                row for row in systemd_incidents if row["unit_name"] == unit_name
+            ]
+            unhealthy = sum(1 for row in unit_checks if not row["healthy"])
+            downtime = 0.0
+            for incident in unit_incidents:
+                started = datetime.fromisoformat(incident["started_at"])
+                ended = (
+                    datetime.fromisoformat(incident["ended_at"])
+                    if incident["ended_at"]
+                    else None
+                )
+                downtime += overlap_seconds(
+                    started, ended, window.start_utc, window.end_utc
+                )
+            systemd_rows.append(
+                {
+                    "unit_name": unit_name,
+                    "checks": len(unit_checks),
+                    "unhealthy_checks": unhealthy,
+                    "downtime_seconds": downtime,
+                    "incidents": len(unit_incidents),
+                }
+            )
+
+        last_public_ip = None
+        last_ip_change = None
+        try:
+            last_public_ip = self.storage.get_meta("last_public_ip")
+            last_ip_change = self.storage.get_meta("last_ip_change_at")
+        except Exception:  # noqa: BLE001
+            pass
+
+        report = {
             "report_id": window.report_id,
             "local_day": window.local_day.isoformat(),
             "timezone": window.timezone,
@@ -266,13 +314,20 @@ class ReportService:
                 "note": (
                     "Sum of per-endpoint downtime can exceed infrastructure-wide "
                     "downtime because overlapping outages are merged for the "
-                    "infrastructure figure."
+                    "infrastructure figure. Monitoring gaps are reported separately "
+                    "and are not counted as uptime."
                 ),
             },
+            "dynamic_dns": {
+                "last_public_ip": last_public_ip,
+                "last_ip_change_at": last_ip_change,
+            },
             "endpoints": per_endpoint,
+            "systemd_units": systemd_rows,
             "incidents": [
                 {
                     "id": row["id"],
+                    "kind": "endpoint",
                     "endpoint_id": row["endpoint_id"],
                     "status": row["status"],
                     "started_at": row["started_at"],
@@ -291,9 +346,33 @@ class ReportService:
                     ),
                 }
                 for row in incidents
+            ]
+            + [
+                {
+                    "id": row["id"],
+                    "kind": "systemd",
+                    "endpoint_id": row["unit_name"],
+                    "status": row["status"],
+                    "started_at": row["started_at"],
+                    "ended_at": row["ended_at"],
+                    "failure_type": row["failure_type"],
+                    "close_reason": row["close_reason"],
+                    "overlap_seconds": overlap_seconds(
+                        datetime.fromisoformat(row["started_at"]),
+                        (
+                            datetime.fromisoformat(row["ended_at"])
+                            if row["ended_at"]
+                            else None
+                        ),
+                        window.start_utc,
+                        window.end_utc,
+                    ),
+                }
+                for row in systemd_incidents
             ],
             "ssl_certificates": ssl_summary,
         }
+        return report
 
     def render_report(self, report: dict[str, Any]) -> tuple[str, str, str]:
         subject = (
@@ -301,21 +380,24 @@ class ReportService:
             f"({report['timezone']})"
         )
         infra = report["infrastructure"]
+        dns = report.get("dynamic_dns") or {}
         lines = [
             subject,
             "",
-            "Infrastructure",
+            "Summary",
             f"- Endpoints: {infra['endpoint_count']}",
-            f"- Checks: {infra['total_checks']}",
+            f"- HTTP checks: {infra['total_checks']}",
             f"- Infrastructure downtime (merged): "
             f"{infra['infrastructure_downtime_seconds']:.0f}s",
-            f"- Sum of endpoint downtime: "
-            f"{infra['sum_endpoint_downtime_seconds']:.0f}s",
             f"- Estimated infrastructure availability: "
             f"{infra['estimated_infrastructure_availability_pct']:.2f}%",
             f"- Note: {infra['note']}",
             "",
-            "Endpoints",
+            "Dynamic DNS / Public IP",
+            f"- Last public IP: {dns.get('last_public_ip') or 'unknown'}",
+            f"- Last IP change at: {dns.get('last_ip_change_at') or 'n/a'}",
+            "",
+            "Websites / APIs",
         ]
         for item in report["endpoints"]:
             lines.append(
@@ -327,13 +409,24 @@ class ReportService:
                 f"p95={item['p95_response_time_ms']}ms "
                 f"incidents={item['incidents']}"
             )
+        lines.extend(["", "systemd units"])
+        if not report.get("systemd_units"):
+            lines.append("- None")
+        for item in report.get("systemd_units") or []:
+            lines.append(
+                f"- {item['unit_name']}: checks={item['checks']} "
+                f"unhealthy={item['unhealthy_checks']} "
+                f"downtime={item['downtime_seconds']:.0f}s "
+                f"incidents={item['incidents']}"
+            )
         lines.extend(["", "Incidents"])
         if not report["incidents"]:
             lines.append("- None")
         for incident in report["incidents"]:
             lines.append(
-                f"- #{incident['id']} {incident['endpoint_id']} "
-                f"{incident['status']} type={incident['failure_type']} "
+                f"- #{incident['id']} [{incident.get('kind', 'endpoint')}] "
+                f"{incident['endpoint_id']} {incident['status']} "
+                f"type={incident['failure_type']} "
                 f"overlap={incident['overlap_seconds']:.0f}s"
             )
         lines.extend(["", "SSL"])
@@ -346,7 +439,67 @@ class ReportService:
             )
 
         body_text = "\n".join(lines)
-        body_html = "<html><body><pre>" + body_text + "</pre></body></html>"
+
+        def _table(headers: list[str], rows: list[list[str]]) -> str:
+            head = "".join(f"<th>{header}</th>" for header in headers)
+            body = "".join(
+                "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
+                for row in rows
+            )
+            return (
+                "<table border='1' cellpadding='4' cellspacing='0'>"
+                f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+            )
+
+        endpoint_rows = [
+            [
+                item["endpoint_id"],
+                str(item["checks"]),
+                str(item["check_success_pct"]),
+                f"{item['estimated_availability_pct']:.2f}",
+                f"{item['downtime_seconds']:.0f}",
+                f"{item['monitoring_gap_seconds']:.0f}",
+                str(item["p95_response_time_ms"]),
+            ]
+            for item in report["endpoints"]
+        ]
+        systemd_table_rows = [
+            [
+                item["unit_name"],
+                str(item["checks"]),
+                str(item["unhealthy_checks"]),
+                f"{item['downtime_seconds']:.0f}",
+                str(item["incidents"]),
+            ]
+            for item in report.get("systemd_units") or []
+        ]
+        body_html = (
+            "<html><body>"
+            f"<h2>{subject}</h2>"
+            "<h3>Summary</h3>"
+            f"<pre>{chr(10).join(lines[2:12])}</pre>"
+            "<h3>Websites / APIs</h3>"
+            + _table(
+                [
+                    "Endpoint",
+                    "Checks",
+                    "Success %",
+                    "Est. avail %",
+                    "Downtime s",
+                    "Gaps s",
+                    "p95 ms",
+                ],
+                endpoint_rows or [["—", "", "", "", "", "", ""]],
+            )
+            + "<h3>systemd</h3>"
+            + _table(
+                ["Unit", "Checks", "Unhealthy", "Downtime s", "Incidents"],
+                systemd_table_rows or [["—", "", "", "", ""]],
+            )
+            + "<h3>Incidents / SSL</h3>"
+            f"<pre>{chr(10).join(lines[lines.index('Incidents'):])}</pre>"
+            "</body></html>"
+        )
         return subject, body_text, body_html
 
     def send_report_for_window(
@@ -369,8 +522,18 @@ class ReportService:
                 window.timezone,
                 report,
             )
+            self.storage.save_daily_endpoint_aggregates(
+                window.local_day.isoformat(),
+                window.timezone,
+                report.get("endpoints") or [],
+            )
+            self.storage.save_daily_systemd_aggregates(
+                window.local_day.isoformat(),
+                window.timezone,
+                report.get("systemd_units") or [],
+            )
         except Exception as error:  # noqa: BLE001
-            logger.error("Failed saving daily report marker: %s", error)
+            logger.error("Failed saving daily report marker/aggregates: %s", error)
         return report
 
     def due_windows(

@@ -11,15 +11,15 @@
   },
   "endpoints": [
     {
-      "id": "company-website",
-      "name": "Company Website",
+      "id": "example-website",
+      "name": "Example Website",
       "url": "https://example.com",
       "type": "website",
       "enabled": true
     },
     {
-      "id": "backend-api",
-      "name": "Backend API",
+      "id": "example-api",
+      "name": "Example API",
       "url": "https://api.example.com/health",
       "type": "api",
       "enabled": true,
@@ -27,13 +27,11 @@
       "max_response_time_ms": 2000
     }
   ],
-  "additional_certificates": [
-    {
-      "host": "mail.example.com",
-      "port": 443
-    }
-  ],
+  "additional_certificates": [],
   "systemd_services": [
-    "nginx.service"
+    "nginx.service",
+    "redis-server.service",
+    "postgresql@15-main.service",
+    "postfix@-.service"
   ]
 }

@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SystemdUnitConfig:
+    unit: str
+    expected_active_states: tuple[str, ...] = ("active",)
+    # When true, inactive+disabled/masked is treated as expected (no incident)
+    allow_inactive_if_disabled: bool = False
+    failure_threshold: int = 1
+    notifications_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -17,25 +27,103 @@ class SystemdEvent:
     unit_name: str
     active_state: str
     sub_state: str
+    load_state: str
+    unit_file_state: str
+    classification: str
     message: str
+    incident_id: Optional[int] = None
+    notifications_enabled: bool = True
+
+
+@dataclass
+class SystemdUnitHealth:
+    unit: str
+    classification: str = "unknown"
+    consecutive_unhealthy: int = 0
+    consecutive_healthy: int = 0
+    active_incident_id: Optional[int] = None
+    last_active_state: str = "unknown"
+    last_sub_state: str = "unknown"
+    last_load_state: str = "unknown"
+    last_unit_file_state: str = "unknown"
+
+
+def classify_unit_state(
+    *,
+    load_state: str,
+    active_state: str,
+    sub_state: str,
+    unit_file_state: str,
+    result: str,
+    expected_active_states: tuple[str, ...],
+    allow_inactive_if_disabled: bool,
+) -> tuple[bool, str]:
+    """Return (is_healthy, classification)."""
+
+    load = (load_state or "unknown").lower()
+    active = (active_state or "unknown").lower()
+    unit_file = (unit_file_state or "unknown").lower()
+    result_l = (result or "").lower()
+
+    if load in {"not-found", "error", "bad-setting", "masked"}:
+        return False, "missing" if load == "not-found" else f"load_{load}"
+
+    if active == "failed" or result_l == "failed":
+        return False, "failed"
+
+    if active in expected_active_states:
+        return True, "healthy"
+
+    if active == "inactive":
+        if allow_inactive_if_disabled and unit_file in {
+            "disabled",
+            "masked",
+            "static",
+        }:
+            return True, "expected_inactive"
+        return False, "inactive"
+
+    if active in {"deactivating", "activating", "reloading", "maintenance"}:
+        # Transient transitional states — treat as degraded/unhealthy for
+        # consecutive thresholding, but classify distinctly.
+        return False, active
+
+    return False, f"unexpected_{active}"
 
 
 class SystemdMonitorService:
-    """Query systemctl show for configured unit names."""
+    """Query systemctl show for configured unit names (including foo@bar)."""
 
     def __init__(
         self,
         storage: Optional[Any] = None,
         event_callback: Optional[Callable[[SystemdEvent], None]] = None,
         systemctl_runner: Optional[Callable[[list[str]], str]] = None,
+        default_failure_threshold: int = 1,
     ):
         self.storage = storage
         self.event_callback = event_callback
         self.systemctl_runner = systemctl_runner or self._run_systemctl
-        self.units: list[str] = []
+        self.default_failure_threshold = default_failure_threshold
+        self.units: list[SystemdUnitConfig] = []
+        self._health: dict[str, SystemdUnitHealth] = {}
 
-    def set_units(self, units: list[str]) -> None:
-        self.units = list(units)
+    def set_units(self, units: list[SystemdUnitConfig] | list[str]) -> None:
+        parsed: list[SystemdUnitConfig] = []
+        for item in units:
+            if isinstance(item, SystemdUnitConfig):
+                parsed.append(item)
+            elif isinstance(item, str):
+                parsed.append(SystemdUnitConfig(unit=item))
+            else:
+                raise TypeError(f"Unsupported systemd unit config: {item!r}")
+        self.units = parsed
+        # Drop health for removed units; abandon incidents
+        current = {unit.unit for unit in self.units}
+        for unit_name in list(self._health):
+            if unit_name not in current:
+                self._abandon(unit_name, reason="removed")
+                self._health.pop(unit_name, None)
 
     def check_all(self) -> list[SystemdEvent]:
         events: list[SystemdEvent] = []
@@ -45,82 +133,226 @@ class SystemdMonitorService:
                 events.append(event)
         return events
 
-    def check_unit(self, unit_name: str) -> Optional[SystemdEvent]:
+    def check_unit(
+        self, unit: SystemdUnitConfig | str
+    ) -> Optional[SystemdEvent]:
+        if isinstance(unit, str):
+            unit = SystemdUnitConfig(unit=unit)
+
+        props = self._show_unit(unit.unit)
+        now = datetime.now(timezone.utc)
+
+        if props is None:
+            load_state = "not-found"
+            active_state = "unknown"
+            sub_state = "unknown"
+            unit_file_state = "unknown"
+            result = ""
+        else:
+            load_state = props.get("LoadState", "unknown")
+            active_state = props.get("ActiveState", "unknown")
+            sub_state = props.get("SubState", "unknown")
+            unit_file_state = props.get("UnitFileState", "unknown")
+            result = props.get("Result", "")
+
+        healthy, classification = classify_unit_state(
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            unit_file_state=unit_file_state,
+            result=result,
+            expected_active_states=unit.expected_active_states,
+            allow_inactive_if_disabled=unit.allow_inactive_if_disabled,
+        )
+
+        health = self._health.get(unit.unit)
+        if health is None:
+            health = SystemdUnitHealth(unit=unit.unit)
+            self._health[unit.unit] = health
+
+        health.classification = classification
+        health.last_active_state = active_state
+        health.last_sub_state = sub_state
+        health.last_load_state = load_state
+        health.last_unit_file_state = unit_file_state
+
+        if self.storage is not None:
+            try:
+                self.storage.record_systemd_check(
+                    unit_name=unit.unit,
+                    healthy=healthy,
+                    classification=classification,
+                    active_state=active_state,
+                    sub_state=sub_state,
+                    load_state=load_state,
+                    unit_file_state=unit_file_state,
+                    checked_at=now,
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed persisting systemd check: %s", error)
+
+        event: Optional[SystemdEvent] = None
+        threshold = max(1, unit.failure_threshold or self.default_failure_threshold)
+
+        if healthy:
+            health.consecutive_healthy += 1
+            health.consecutive_unhealthy = 0
+            if health.active_incident_id is not None:
+                incident_id = health.active_incident_id
+                if self.storage is not None:
+                    try:
+                        self.storage.close_systemd_incident(
+                            incident_id, now, close_reason="recovered"
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            "Failed closing systemd incident: %s", error
+                        )
+                health.active_incident_id = None
+                event = SystemdEvent(
+                    event_type="recover",
+                    unit_name=unit.unit,
+                    active_state=active_state,
+                    sub_state=sub_state,
+                    load_state=load_state,
+                    unit_file_state=unit_file_state,
+                    classification=classification,
+                    message=(
+                        f"systemd unit {unit.unit} recovered "
+                        f"({active_state}/{sub_state})"
+                    ),
+                    incident_id=incident_id,
+                    notifications_enabled=unit.notifications_enabled,
+                )
+        else:
+            health.consecutive_unhealthy += 1
+            health.consecutive_healthy = 0
+            if health.active_incident_id is None:
+                if self.storage is not None:
+                    try:
+                        health.active_incident_id = (
+                            self.storage.open_systemd_incident(
+                                unit.unit,
+                                now,
+                                classification,
+                                (
+                                    f"{classification}: "
+                                    f"{active_state}/{sub_state} "
+                                    f"load={load_state} "
+                                    f"unit_file={unit_file_state}"
+                                ),
+                            )
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            "Failed opening systemd incident: %s", error
+                        )
+            elif self.storage is not None:
+                try:
+                    self.storage.update_systemd_incident(
+                        health.active_incident_id,
+                        failure_count=health.consecutive_unhealthy,
+                        failure_type=classification,
+                        last_error=(
+                            f"{classification}: {active_state}/{sub_state}"
+                        ),
+                    )
+                except Exception as error:  # noqa: BLE001
+                    logger.error("Failed updating systemd incident: %s", error)
+
+            if health.consecutive_unhealthy == threshold:
+                event = SystemdEvent(
+                    event_type="fail",
+                    unit_name=unit.unit,
+                    active_state=active_state,
+                    sub_state=sub_state,
+                    load_state=load_state,
+                    unit_file_state=unit_file_state,
+                    classification=classification,
+                    message=(
+                        f"systemd unit {unit.unit} unhealthy "
+                        f"({classification}: {active_state}/{sub_state})"
+                    ),
+                    incident_id=health.active_incident_id,
+                    notifications_enabled=unit.notifications_enabled,
+                )
+            elif health.consecutive_unhealthy > threshold:
+                logger.debug(
+                    "systemd still unhealthy %s (%s)",
+                    unit.unit,
+                    classification,
+                )
+
+        if self.storage is not None:
+            try:
+                self.storage.save_systemd_state(
+                    unit.unit,
+                    active_state,
+                    sub_state,
+                    is_failed=not healthy,
+                    failure_started_at=(
+                        now if not healthy and health.consecutive_unhealthy == 1
+                        else None
+                    ),
+                    load_state=load_state,
+                    unit_file_state=unit_file_state,
+                    classification=classification,
+                    active_incident_id=health.active_incident_id,
+                    consecutive_unhealthy=health.consecutive_unhealthy,
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed saving systemd state: %s", error)
+
+        if event is not None:
+            self._emit(event)
+        return event
+
+    def _abandon(self, unit_name: str, reason: str) -> None:
+        health = self._health.get(unit_name)
+        if health is None or health.active_incident_id is None:
+            return
+        if self.storage is not None:
+            try:
+                self.storage.close_systemd_incident(
+                    health.active_incident_id,
+                    datetime.now(timezone.utc),
+                    close_reason=reason,
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed abandoning systemd incident: %s", error)
+        health.active_incident_id = None
+
+    def _show_unit(self, unit_name: str) -> Optional[dict[str, str]]:
         try:
             output = self.systemctl_runner(
                 [
                     "systemctl",
                     "show",
                     unit_name,
-                    "--property=ActiveState,SubState,Result",
+                    "--property=LoadState,ActiveState,SubState,Result,UnitFileState",
                     "--no-page",
                 ]
             )
         except Exception as error:  # noqa: BLE001
             logger.warning("systemctl show failed for %s: %s", unit_name, error)
+            # Distinguish command failure from missing unit when possible
+            message = str(error).lower()
+            if "not found" in message or "could not be found" in message:
+                return {
+                    "LoadState": "not-found",
+                    "ActiveState": "inactive",
+                    "SubState": "dead",
+                    "Result": "",
+                    "UnitFileState": "bad",
+                }
             return None
 
-        props = {}
+        props: dict[str, str] = {}
         for line in output.splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
                 props[key.strip()] = value.strip()
-
-        active_state = props.get("ActiveState", "unknown")
-        sub_state = props.get("SubState", "unknown")
-        is_failed = active_state == "failed" or props.get("Result") == "failed"
-
-        previous = None
-        if self.storage is not None:
-            try:
-                previous = self.storage.get_systemd_state(unit_name)
-            except Exception as error:  # noqa: BLE001
-                logger.error("Failed reading systemd state: %s", error)
-
-        was_failed = bool(previous and previous["is_failed"])
-        failure_started_at = None
-        if previous and previous["failure_started_at"]:
-            failure_started_at = datetime.fromisoformat(
-                previous["failure_started_at"]
-            )
-        if is_failed and failure_started_at is None:
-            failure_started_at = datetime.now(timezone.utc)
-        if not is_failed:
-            failure_started_at = None
-
-        if self.storage is not None:
-            try:
-                self.storage.save_systemd_state(
-                    unit_name,
-                    active_state,
-                    sub_state,
-                    is_failed,
-                    failure_started_at,
-                )
-            except Exception as error:  # noqa: BLE001
-                logger.error("Failed saving systemd state: %s", error)
-
-        event = None
-        if is_failed and not was_failed:
-            event = SystemdEvent(
-                event_type="fail",
-                unit_name=unit_name,
-                active_state=active_state,
-                sub_state=sub_state,
-                message=f"systemd unit {unit_name} failed ({active_state}/{sub_state})",
-            )
-        elif was_failed and not is_failed:
-            event = SystemdEvent(
-                event_type="recover",
-                unit_name=unit_name,
-                active_state=active_state,
-                sub_state=sub_state,
-                message=f"systemd unit {unit_name} recovered ({active_state}/{sub_state})",
-            )
-
-        if event is not None:
-            self._emit(event)
-        return event
+        return props
 
     def _emit(self, event: SystemdEvent) -> None:
         if self.event_callback is None:
@@ -141,6 +373,8 @@ class SystemdMonitorService:
         )
         if completed.returncode != 0:
             raise RuntimeError(
-                completed.stderr.strip() or f"systemctl exit {completed.returncode}"
+                completed.stderr.strip()
+                or completed.stdout.strip()
+                or f"systemctl exit {completed.returncode}"
             )
         return completed.stdout

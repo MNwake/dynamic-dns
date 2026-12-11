@@ -29,5 +29,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 
+# Resource accounting (ignored on older systemd if unsupported)
+CPUAccounting=true
+MemoryAccounting=true
+TasksAccounting=true
+
 [Install]
 WantedBy=multi-user.target
