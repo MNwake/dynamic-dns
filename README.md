@@ -49,6 +49,8 @@ python -m unittest discover -s tests -v
 - Missing/invalid health config or SQLite issues log errors and leave DNS running.
 - Notifications require SMTP env vars; without them the app still monitors and queues nothing deliverable.
 - Daily reports use the previous calendar day in `REPORT_TIMEZONE` / monitoring settings (DST-aware).
+- Endpoints inherit a default `check_interval` of 60 seconds unless overridden.
+- Health-check history retention defaults to 7 days (`monitoring.json` → `retention.health_checks_days`); incidents are kept indefinitely by default.
 
 ## Deployment
 

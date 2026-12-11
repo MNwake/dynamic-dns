@@ -117,13 +117,32 @@ class StorageTests(unittest.TestCase):
         self._ensure_endpoint()
         now = datetime.now(timezone.utc)
         self.storage.record_health_check(
-            "site", True, 200, 1.0, None, None, now - timedelta(days=40)
+            "site", True, 200, 1.0, None, None, now - timedelta(days=8)
+        )
+        self.storage.record_health_check(
+            "site", True, 200, 1.0, None, None, now - timedelta(days=3)
         )
         self.storage.record_health_check(
             "site", True, 200, 1.0, None, None, now
         )
-        deleted = self.storage.cleanup_old_health_checks(30, now=now)
+        # Default retention is 7 days: older-than-7 deleted, newer kept
+        deleted = self.storage.cleanup_old_health_checks(7, now=now)
         self.assertEqual(deleted, 1)
+        remaining = self.storage.get_health_checks(
+            "site", now - timedelta(days=10), now + timedelta(minutes=1)
+        )
+        self.assertEqual(len(remaining), 2)
+
+    def test_default_monitoring_retention_is_seven_days(self):
+        from services.monitoring_config import (
+            MonitoringSettings,
+            parse_monitoring_settings,
+        )
+
+        self.assertEqual(MonitoringSettings().retention.health_checks_days, 7)
+        parsed = parse_monitoring_settings({"retention": {}})
+        self.assertEqual(parsed.retention.health_checks_days, 7)
+        self.assertIsNone(parsed.retention.incidents_days)
 
 
 if __name__ == "__main__":

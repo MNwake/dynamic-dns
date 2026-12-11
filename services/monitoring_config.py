@@ -36,7 +36,7 @@ class ReportPrefs:
 
 @dataclass
 class RetentionPrefs:
-    health_checks_days: int = 30
+    health_checks_days: int = 7
     incidents_days: Optional[int] = None  # None = keep indefinitely
 
 
@@ -130,7 +130,7 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         )
     retention = RetentionPrefs(
         health_checks_days=_as_int(
-            ret_raw.get("health_checks_days", 30),
+            ret_raw.get("health_checks_days", 7),
             "retention.health_checks_days",
             minimum=1,
         ),

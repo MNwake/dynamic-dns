@@ -23,7 +23,6 @@
       "url": "https://api.example.com/health",
       "type": "api",
       "enabled": true,
-      "check_interval": 30,
       "expected_json": { "status": "ok" },
       "max_response_time_ms": 2000
     }
