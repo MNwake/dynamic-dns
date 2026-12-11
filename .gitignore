@@ -3,8 +3,16 @@
 .env.*
 !.env.example
 
-# Private production health endpoints (use endpoints.example.json)
+# Private production configs (use *.example.json)
 config/endpoints.json
+config/monitoring.json
+
+# Runtime / SQLite
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+!data/.gitkeep
 
 # Virtual environment
 .venv/

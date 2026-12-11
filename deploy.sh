@@ -55,7 +55,7 @@ set -euo pipefail
 
 REMOTE_DIR="$1"
 
-mkdir -p "$REMOTE_DIR"
+mkdir -p "$REMOTE_DIR" "$REMOTE_DIR/config" "$REMOTE_DIR/data"
 
 REMOTE
 
@@ -123,39 +123,43 @@ else
 fi
 
 # ==========================================
-# Health endpoint configuration (optional)
+# Private configs (never overwrite production)
 # ==========================================
 
-log "Preparing remote health config directory"
+log "Preparing remote private config files"
 
 ssh "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" <<'REMOTE'
 
 set -euo pipefail
 
 REMOTE_DIR="$1"
-mkdir -p "$REMOTE_DIR/config"
+mkdir -p "$REMOTE_DIR/config" "$REMOTE_DIR/data"
 
 REMOTE
 
-if [[ -f "config/endpoints.json" ]]; then
+copy_private_if_absent() {
+    local relative="$1"
+    local label="$2"
 
-    if ssh "$REMOTE_HOST" "test -f '$REMOTE_DIR/config/endpoints.json'"; then
-
-        log "Preserving existing remote health endpoints config"
-
+    if [[ -f "$relative" ]]; then
+        if ssh "$REMOTE_HOST" "test -f '$REMOTE_DIR/$relative'"; then
+            log "Preserving existing remote $label"
+        else
+            log "Transferring initial $label"
+            scp "$relative" "$REMOTE_HOST:$REMOTE_DIR/$relative"
+            ssh "$REMOTE_HOST" "chmod 600 '$REMOTE_DIR/$relative'"
+        fi
     else
-
-        log "Transferring initial health endpoints configuration"
-
-        scp "config/endpoints.json" \
-            "$REMOTE_HOST:$REMOTE_DIR/config/endpoints.json"
-
+        log "No local $relative; remote may run without it"
     fi
+}
 
-else
+copy_private_if_absent "config/endpoints.json" "health endpoints config"
+copy_private_if_absent "config/monitoring.json" "monitoring settings"
 
-    log "No local config/endpoints.json; remote may run DNS-only"
-
+# Preserve SQLite history explicitly (never wipe)
+if ssh "$REMOTE_HOST" "test -f '$REMOTE_DIR/data/monitoring.db'"; then
+    log "Preserving existing remote SQLite database"
 fi
 
 # ==========================================
@@ -177,7 +181,11 @@ SERVICE_GROUP=$(id -gn)
 
 cd "$REMOTE_DIR"
 
-chmod 600 .env
+mkdir -p config data
+chmod 700 data || true
+chmod 600 .env 2>/dev/null || true
+chmod 600 config/endpoints.json 2>/dev/null || true
+chmod 600 config/monitoring.json 2>/dev/null || true
 
 # ==========================================
 # Python environment
@@ -203,7 +211,25 @@ echo "Installing Python dependencies"
 echo "Validating Python source"
 
 .venv/bin/python -m compileall \
-    -q main.py services/
+    -q main.py services/ storage/
+
+# Safe schema init / migration (creates DB if missing; keeps history)
+echo "Ensuring SQLite schema"
+
+.venv/bin/python - <<'PYTHON'
+from pathlib import Path
+import os
+from dotenv import load_dotenv
+from storage import SQLiteStorage
+
+load_dotenv(".env")
+db_path = Path(os.getenv("DATABASE_PATH", "data/monitoring.db"))
+if not db_path.is_absolute():
+    db_path = Path.cwd() / db_path
+storage = SQLiteStorage(db_path)
+storage.close()
+print(f"SQLite ready at {db_path}")
+PYTHON
 
 # ==========================================
 # Validate environment
@@ -236,6 +262,12 @@ if missing:
     )
 
 print("Environment configuration valid")
+print(
+    "SMTP tip: to enable email on an existing host, add SMTP_HOST, "
+    "SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO "
+    "to .env (chmod 600), optionally copy config/monitoring.example.json "
+    "to config/monitoring.json, then: sudo systemctl restart dynamic-dns"
+)
 
 PYTHON
 
@@ -302,3 +334,4 @@ sudo journalctl \
 REMOTE
 
 log "Deployment successful"
+log "SMTP on existing host: edit remote .env with SMTP_*/EMAIL_*, ensure config/monitoring.json exists, restart dynamic-dns"

@@ -1,0 +1,27 @@
+{
+  "notifications": {
+    "enabled": true,
+    "degradation_alerts": false,
+    "ip_change_alerts": true,
+    "cert_alerts": true,
+    "systemd_alerts": true,
+    "daily_report": true
+  },
+  "certificate_thresholds_days": [30, 14, 7, 3, 1],
+  "notify_on_cert_renewal": true,
+  "report": {
+    "enabled": true,
+    "hour": 7,
+    "minute": 0,
+    "timezone": "America/New_York",
+    "catch_up_days": 3
+  },
+  "retention": {
+    "health_checks_days": 30,
+    "incidents_days": null
+  },
+  "ssl_check_interval": 3600,
+  "systemd_check_interval": 60,
+  "notification_worker_interval": 15,
+  "cleanup_interval": 3600
+}

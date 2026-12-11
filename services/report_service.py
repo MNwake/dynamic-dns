@@ -1,0 +1,416 @@
+"""Daily monitoring reports with timezone/DST-aware windows."""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from services.monitoring_config import MonitoringSettings
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class DayWindow:
+    local_day: date
+    start_utc: datetime
+    end_utc: datetime
+    timezone: str
+    report_id: str
+
+
+def previous_calendar_day_window(
+    now_utc: datetime, tz_name: str
+) -> DayWindow:
+    """Return UTC bounds for the previous calendar day in tz_name (DST-safe)."""
+
+    tz = ZoneInfo(tz_name)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    local_now = now_utc.astimezone(tz)
+    local_day = local_now.date() - timedelta(days=1)
+    start_local = datetime(
+        local_day.year, local_day.month, local_day.day, 0, 0, 0, tzinfo=tz
+    )
+    end_local = start_local + timedelta(days=1)
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = end_local.astimezone(timezone.utc)
+    report_id = f"daily:{tz_name}:{local_day.isoformat()}"
+    return DayWindow(
+        local_day=local_day,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        timezone=tz_name,
+        report_id=report_id,
+    )
+
+
+def calendar_day_window(local_day: date, tz_name: str) -> DayWindow:
+    tz = ZoneInfo(tz_name)
+    start_local = datetime(
+        local_day.year, local_day.month, local_day.day, 0, 0, 0, tzinfo=tz
+    )
+    end_local = start_local + timedelta(days=1)
+    return DayWindow(
+        local_day=local_day,
+        start_utc=start_local.astimezone(timezone.utc),
+        end_utc=end_local.astimezone(timezone.utc),
+        timezone=tz_name,
+        report_id=f"daily:{tz_name}:{local_day.isoformat()}",
+    )
+
+
+def _percentile(values: list[float], pct: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    low = math.floor(rank)
+    high = math.ceil(rank)
+    if low == high:
+        return ordered[low]
+    weight = rank - low
+    return ordered[low] * (1 - weight) + ordered[high] * weight
+
+
+def overlap_seconds(
+    start_a: datetime,
+    end_a: Optional[datetime],
+    window_start: datetime,
+    window_end: datetime,
+) -> float:
+    effective_end = end_a or window_end
+    left = max(start_a, window_start)
+    right = min(effective_end, window_end)
+    return max(0.0, (right - left).total_seconds())
+
+
+def merge_intervals(
+    intervals: list[tuple[datetime, datetime]]
+) -> list[tuple[datetime, datetime]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda item: item[0])
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        last_start, last_end = merged[-1]
+        if start <= last_end:
+            merged[-1] = (last_start, max(last_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+class ReportService:
+    def __init__(
+        self,
+        storage: Any,
+        notification_service: Optional[Any] = None,
+        settings: Optional[MonitoringSettings] = None,
+        endpoint_provider: Optional[Any] = None,
+    ):
+        self.storage = storage
+        self.notification_service = notification_service
+        self.settings = settings or MonitoringSettings()
+        self.endpoint_provider = endpoint_provider
+
+    def update_settings(self, settings: MonitoringSettings) -> None:
+        self.settings = settings
+
+    def build_report(self, window: DayWindow) -> dict[str, Any]:
+        checks = self.storage.get_health_checks(
+            None, window.start_utc, window.end_utc
+        )
+        incidents = self.storage.get_incidents_overlapping(
+            window.start_utc, window.end_utc
+        )
+        certificates = (
+            self.storage.list_certificates() if self.storage else []
+        )
+
+        endpoint_ids = sorted({row["endpoint_id"] for row in checks} |
+                              {row["endpoint_id"] for row in incidents})
+        if self.endpoint_provider is not None:
+            for endpoint in self.endpoint_provider.get_endpoints(enabled_only=False):
+                if endpoint.id not in endpoint_ids:
+                    endpoint_ids.append(endpoint.id)
+            endpoint_ids = sorted(set(endpoint_ids))
+
+        window_seconds = (window.end_utc - window.start_utc).total_seconds()
+        per_endpoint: list[dict[str, Any]] = []
+        downtime_intervals: list[tuple[datetime, datetime]] = []
+
+        for endpoint_id in endpoint_ids:
+            endpoint_checks = [
+                row for row in checks if row["endpoint_id"] == endpoint_id
+            ]
+            endpoint_incidents = [
+                row for row in incidents if row["endpoint_id"] == endpoint_id
+            ]
+            successes = sum(1 for row in endpoint_checks if row["success"])
+            failures = len(endpoint_checks) - successes
+            times = [
+                float(row["response_time_ms"])
+                for row in endpoint_checks
+                if row["response_time_ms"] is not None
+            ]
+            downtime = 0.0
+            for incident in endpoint_incidents:
+                started = datetime.fromisoformat(incident["started_at"])
+                ended = (
+                    datetime.fromisoformat(incident["ended_at"])
+                    if incident["ended_at"]
+                    else None
+                )
+                seconds = overlap_seconds(
+                    started, ended, window.start_utc, window.end_utc
+                )
+                downtime += seconds
+                if seconds > 0:
+                    left = max(started, window.start_utc)
+                    right = min(ended or window.end_utc, window.end_utc)
+                    downtime_intervals.append((left, right))
+
+            # Monitoring gaps: large gaps between consecutive checks
+            gap_seconds = 0.0
+            ordered_checks = sorted(
+                endpoint_checks, key=lambda row: row["checked_at"]
+            )
+            expected_interval = 60.0
+            if self.endpoint_provider is not None:
+                endpoint = self.endpoint_provider.get_endpoint(endpoint_id)
+                if endpoint is not None:
+                    expected_interval = float(endpoint.check_interval)
+            for index in range(1, len(ordered_checks)):
+                prev = datetime.fromisoformat(ordered_checks[index - 1]["checked_at"])
+                curr = datetime.fromisoformat(ordered_checks[index]["checked_at"])
+                delta = (curr - prev).total_seconds()
+                if delta > expected_interval * 2.5:
+                    gap_seconds += delta - expected_interval
+
+            check_success_pct = (
+                (successes / len(endpoint_checks) * 100.0)
+                if endpoint_checks
+                else None
+            )
+            estimated_availability_pct = max(
+                0.0,
+                min(100.0, (1.0 - (downtime / window_seconds)) * 100.0),
+            )
+
+            per_endpoint.append(
+                {
+                    "endpoint_id": endpoint_id,
+                    "checks": len(endpoint_checks),
+                    "successes": successes,
+                    "failures": failures,
+                    "check_success_pct": check_success_pct,
+                    "estimated_availability_pct": estimated_availability_pct,
+                    "downtime_seconds": downtime,
+                    "monitoring_gap_seconds": gap_seconds,
+                    "avg_response_time_ms": (
+                        sum(times) / len(times) if times else None
+                    ),
+                    "p95_response_time_ms": _percentile(times, 95),
+                    "incidents": len(endpoint_incidents),
+                }
+            )
+
+        merged = merge_intervals(downtime_intervals)
+        infra_downtime = sum(
+            (end - start).total_seconds() for start, end in merged
+        )
+        sum_endpoint_downtime = sum(
+            item["downtime_seconds"] for item in per_endpoint
+        )
+
+        ssl_summary = []
+        for cert in certificates:
+            ssl_summary.append(
+                {
+                    "host": cert["host"],
+                    "port": cert["port"],
+                    "days_remaining": cert["days_remaining"],
+                    "issuer": cert["issuer"],
+                    "hostname_valid": bool(cert["hostname_valid"])
+                    if cert["hostname_valid"] is not None
+                    else None,
+                    "trust_valid": bool(cert["trust_valid"])
+                    if cert["trust_valid"] is not None
+                    else None,
+                    "last_error": cert["last_error"],
+                }
+            )
+
+        return {
+            "report_id": window.report_id,
+            "local_day": window.local_day.isoformat(),
+            "timezone": window.timezone,
+            "period_start_utc": window.start_utc.isoformat(),
+            "period_end_utc": window.end_utc.isoformat(),
+            "infrastructure": {
+                "endpoint_count": len(per_endpoint),
+                "total_checks": len(checks),
+                "infrastructure_downtime_seconds": infra_downtime,
+                "sum_endpoint_downtime_seconds": sum_endpoint_downtime,
+                "estimated_infrastructure_availability_pct": max(
+                    0.0,
+                    min(100.0, (1.0 - (infra_downtime / window_seconds)) * 100.0),
+                ),
+                "note": (
+                    "Sum of per-endpoint downtime can exceed infrastructure-wide "
+                    "downtime because overlapping outages are merged for the "
+                    "infrastructure figure."
+                ),
+            },
+            "endpoints": per_endpoint,
+            "incidents": [
+                {
+                    "id": row["id"],
+                    "endpoint_id": row["endpoint_id"],
+                    "status": row["status"],
+                    "started_at": row["started_at"],
+                    "ended_at": row["ended_at"],
+                    "failure_type": row["failure_type"],
+                    "close_reason": row["close_reason"],
+                    "overlap_seconds": overlap_seconds(
+                        datetime.fromisoformat(row["started_at"]),
+                        (
+                            datetime.fromisoformat(row["ended_at"])
+                            if row["ended_at"]
+                            else None
+                        ),
+                        window.start_utc,
+                        window.end_utc,
+                    ),
+                }
+                for row in incidents
+            ],
+            "ssl_certificates": ssl_summary,
+        }
+
+    def render_report(self, report: dict[str, Any]) -> tuple[str, str, str]:
+        subject = (
+            f"[DAILY REPORT] Monitoring summary for {report['local_day']} "
+            f"({report['timezone']})"
+        )
+        infra = report["infrastructure"]
+        lines = [
+            subject,
+            "",
+            "Infrastructure",
+            f"- Endpoints: {infra['endpoint_count']}",
+            f"- Checks: {infra['total_checks']}",
+            f"- Infrastructure downtime (merged): "
+            f"{infra['infrastructure_downtime_seconds']:.0f}s",
+            f"- Sum of endpoint downtime: "
+            f"{infra['sum_endpoint_downtime_seconds']:.0f}s",
+            f"- Estimated infrastructure availability: "
+            f"{infra['estimated_infrastructure_availability_pct']:.2f}%",
+            f"- Note: {infra['note']}",
+            "",
+            "Endpoints",
+        ]
+        for item in report["endpoints"]:
+            lines.append(
+                f"- {item['endpoint_id']}: checks={item['checks']} "
+                f"success%={item['check_success_pct']} "
+                f"est.availability%={item['estimated_availability_pct']:.2f} "
+                f"downtime={item['downtime_seconds']:.0f}s "
+                f"gaps={item['monitoring_gap_seconds']:.0f}s "
+                f"p95={item['p95_response_time_ms']}ms "
+                f"incidents={item['incidents']}"
+            )
+        lines.extend(["", "Incidents"])
+        if not report["incidents"]:
+            lines.append("- None")
+        for incident in report["incidents"]:
+            lines.append(
+                f"- #{incident['id']} {incident['endpoint_id']} "
+                f"{incident['status']} type={incident['failure_type']} "
+                f"overlap={incident['overlap_seconds']:.0f}s"
+            )
+        lines.extend(["", "SSL"])
+        if not report["ssl_certificates"]:
+            lines.append("- None tracked")
+        for cert in report["ssl_certificates"]:
+            lines.append(
+                f"- {cert['host']}:{cert['port']} days={cert['days_remaining']} "
+                f"issuer={cert['issuer']}"
+            )
+
+        body_text = "\n".join(lines)
+        body_html = "<html><body><pre>" + body_text + "</pre></body></html>"
+        return subject, body_text, body_html
+
+    def send_report_for_window(
+        self, window: DayWindow, *, force: bool = False
+    ) -> Optional[dict[str, Any]]:
+        if not force and self.storage.report_already_sent(window.report_id):
+            logger.debug("Report already sent: %s", window.report_id)
+            return None
+        report = self.build_report(window)
+        subject, body_text, body_html = self.render_report(report)
+        if self.notification_service is not None:
+            self.notification_service.enqueue_report(
+                window.report_id, subject, body_text, body_html, payload=report
+            )
+        try:
+            self.storage.save_daily_report(
+                window.report_id,
+                window.start_utc,
+                window.end_utc,
+                window.timezone,
+                report,
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.error("Failed saving daily report marker: %s", error)
+        return report
+
+    def due_windows(
+        self, now_utc: Optional[datetime] = None
+    ) -> list[DayWindow]:
+        """Return report windows that should be sent (previous day + catch-up)."""
+
+        settings = self.settings.report
+        if not settings.enabled:
+            return []
+        now_utc = now_utc or datetime.now(timezone.utc)
+        tz = ZoneInfo(settings.timezone)
+        local_now = now_utc.astimezone(tz)
+        send_today = local_now.replace(
+            hour=settings.hour,
+            minute=settings.minute,
+            second=0,
+            microsecond=0,
+        )
+        windows: list[DayWindow] = []
+        if local_now < send_today:
+            return windows
+
+        catch_up = max(0, settings.catch_up_days)
+        for offset in range(1, catch_up + 2):
+            day = local_now.date() - timedelta(days=offset)
+            window = calendar_day_window(day, settings.timezone)
+            if not self.storage.report_already_sent(window.report_id):
+                windows.append(window)
+        # Prefer chronological order
+        windows.sort(key=lambda item: item.local_day)
+        return windows
+
+    def process_due_reports(
+        self, now_utc: Optional[datetime] = None
+    ) -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+        for window in self.due_windows(now_utc=now_utc):
+            report = self.send_report_for_window(window)
+            if report is not None:
+                sent.append(report)
+                logger.info("Queued daily report %s", window.report_id)
+        return sent

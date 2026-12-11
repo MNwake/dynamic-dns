@@ -1,7 +1,8 @@
-"""Website and API health monitoring service."""
+"""Website and API health monitoring service with SQLite-backed incidents."""
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import (
     HTTPRedirectHandler,
     HTTPSHandler,
@@ -52,12 +54,15 @@ class Endpoint:
     timeout: int = 10
     expected_status_codes: tuple[int, ...] = (200,)
     expected_json: Optional[dict[str, Any]] = None
+    expected_content: Optional[str] = None
     follow_redirects: bool = True
     failure_threshold: int = 3
+    recovery_threshold: int = 1
+    max_response_time_ms: Optional[float] = None
+    monitor_ssl: bool = True
+    notifications_enabled: bool = True
 
     def validation_fingerprint(self) -> tuple:
-        """Identity of URL/validation criteria; changes reset health state."""
-
         expected_json = None
         if self.expected_json is not None:
             expected_json = json.dumps(
@@ -68,16 +73,17 @@ class Endpoint:
             self.type,
             self.expected_status_codes,
             expected_json,
+            self.expected_content,
             self.follow_redirects,
             self.failure_threshold,
+            self.recovery_threshold,
+            self.max_response_time_ms,
             self.timeout,
         )
 
 
 @dataclass
 class HealthCheckResult:
-    """Outcome of a single HTTP health check."""
-
     endpoint_id: str
     success: bool
     status_code: Optional[int]
@@ -96,12 +102,6 @@ class HealthCheckResult:
 
 @dataclass
 class EndpointHealth:
-    """In-memory rolling health statistics for one endpoint.
-
-    Designed so a future persistence layer can serialize ``to_dict()``
-    without changing HealthMonitorService internals.
-    """
-
     endpoint_id: str
     state: HealthState = HealthState.UNKNOWN
     consecutive_failures: int = 0
@@ -117,6 +117,7 @@ class EndpointHealth:
     last_failure_at: Optional[datetime] = None
     outage_started_at: Optional[datetime] = None
     recovered_at: Optional[datetime] = None
+    active_incident_id: Optional[int] = None
     _response_time_sum_ms: float = field(default=0.0, repr=False)
 
     def outage_duration_seconds(
@@ -160,14 +161,13 @@ class EndpointHealth:
             "recovered_at": (
                 self.recovered_at.isoformat() if self.recovered_at else None
             ),
+            "active_incident_id": self.active_incident_id,
             "outage_duration_seconds": self.outage_duration_seconds(),
         }
 
 
 @dataclass(frozen=True)
 class HealthTransitionEvent:
-    """Structured state-transition hook for a future NotificationService."""
-
     endpoint_id: str
     endpoint_name: str
     event_type: TransitionType
@@ -177,6 +177,8 @@ class HealthTransitionEvent:
     message: str
     outage_duration_seconds: Optional[float] = None
     result: Optional[HealthCheckResult] = None
+    incident_id: Optional[int] = None
+    notifications_enabled: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -189,15 +191,27 @@ class HealthTransitionEvent:
             "message": self.message,
             "outage_duration_seconds": self.outage_duration_seconds,
             "result": self.result.to_dict() if self.result else None,
+            "incident_id": self.incident_id,
+            "notifications_enabled": self.notifications_enabled,
         }
+
+
+@dataclass(frozen=True)
+class CertificateTarget:
+    host: str
+    port: int
+    source: str = "endpoint"  # endpoint | additional
+
+
+@dataclass(frozen=True)
+class EndpointsConfig:
+    endpoints: list[Endpoint]
+    additional_certificates: list[CertificateTarget]
+    systemd_services: list[str]
 
 
 class ConfigValidationError(ValueError):
     """Raised when endpoint configuration is invalid."""
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _as_bool(value: Any, field_name: str) -> bool:
@@ -212,6 +226,18 @@ def _as_positive_int(value: Any, field_name: str) -> int:
     if value <= 0:
         raise ConfigValidationError(f"{field_name} must be > 0")
     return value
+
+
+def _as_optional_positive_number(
+    value: Any, field_name: str
+) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigValidationError(f"{field_name} must be a number")
+    if value <= 0:
+        raise ConfigValidationError(f"{field_name} must be > 0")
+    return float(value)
 
 
 def _as_status_codes(value: Any, field_name: str) -> tuple[int, ...]:
@@ -229,15 +255,11 @@ def _as_status_codes(value: Any, field_name: str) -> tuple[int, ...]:
     return tuple(codes)
 
 
-def validate_and_parse_config(raw: Any) -> list[Endpoint]:
-    """Validate raw JSON config and return enabled+disabled endpoint models."""
-
+def validate_and_parse_config(raw: Any) -> EndpointsConfig:
     if not isinstance(raw, dict):
         raise ConfigValidationError("Config root must be an object")
 
-    defaults = raw.get("defaults", {})
-    if defaults is None:
-        defaults = {}
+    defaults = raw.get("defaults") or {}
     if not isinstance(defaults, dict):
         raise ConfigValidationError("defaults must be an object")
 
@@ -250,6 +272,9 @@ def validate_and_parse_config(raw: Any) -> list[Endpoint]:
     default_threshold = _as_positive_int(
         defaults.get("failure_threshold", 3), "defaults.failure_threshold"
     )
+    default_recovery = _as_positive_int(
+        defaults.get("recovery_threshold", 1), "defaults.recovery_threshold"
+    )
     default_codes = _as_status_codes(
         defaults.get("expected_status_codes", [200]),
         "defaults.expected_status_codes",
@@ -257,6 +282,17 @@ def validate_and_parse_config(raw: Any) -> list[Endpoint]:
     default_follow = _as_bool(
         defaults.get("follow_redirects", True),
         "defaults.follow_redirects",
+    )
+    default_max_rt = _as_optional_positive_number(
+        defaults.get("max_response_time_ms"),
+        "defaults.max_response_time_ms",
+    )
+    default_monitor_ssl = _as_bool(
+        defaults.get("monitor_ssl", True), "defaults.monitor_ssl"
+    )
+    default_notifications = _as_bool(
+        defaults.get("notifications_enabled", True),
+        "defaults.notifications_enabled",
     )
 
     endpoints_raw = raw.get("endpoints")
@@ -281,7 +317,6 @@ def validate_and_parse_config(raw: Any) -> list[Endpoint]:
         if endpoint_id in seen_ids:
             raise ConfigValidationError(f"Duplicate endpoint id: {endpoint_id}")
         seen_ids.add(endpoint_id)
-
         if not isinstance(name, str) or not name.strip():
             raise ConfigValidationError(
                 f"{prefix}.name must be a non-empty string"
@@ -299,32 +334,15 @@ def validate_and_parse_config(raw: Any) -> list[Endpoint]:
                 f"{prefix}.type must be 'website' or 'api'"
             )
 
-        enabled = _as_bool(item.get("enabled", True), f"{prefix}.enabled")
-        check_interval = _as_positive_int(
-            item.get("check_interval", default_interval),
-            f"{prefix}.check_interval",
-        )
-        timeout = _as_positive_int(
-            item.get("timeout", default_timeout),
-            f"{prefix}.timeout",
-        )
-        failure_threshold = _as_positive_int(
-            item.get("failure_threshold", default_threshold),
-            f"{prefix}.failure_threshold",
-        )
-        expected_status_codes = _as_status_codes(
-            item.get("expected_status_codes", list(default_codes)),
-            f"{prefix}.expected_status_codes",
-        )
-        follow_redirects = _as_bool(
-            item.get("follow_redirects", default_follow),
-            f"{prefix}.follow_redirects",
-        )
-
         expected_json = item.get("expected_json")
         if expected_json is not None and not isinstance(expected_json, dict):
             raise ConfigValidationError(
                 f"{prefix}.expected_json must be an object when set"
+            )
+        expected_content = item.get("expected_content")
+        if expected_content is not None and not isinstance(expected_content, str):
+            raise ConfigValidationError(
+                f"{prefix}.expected_content must be a string when set"
             )
 
         endpoints.append(
@@ -333,22 +351,85 @@ def validate_and_parse_config(raw: Any) -> list[Endpoint]:
                 name=name,
                 url=url,
                 type=endpoint_type,
-                enabled=enabled,
-                check_interval=check_interval,
-                timeout=timeout,
-                expected_status_codes=expected_status_codes,
+                enabled=_as_bool(item.get("enabled", True), f"{prefix}.enabled"),
+                check_interval=_as_positive_int(
+                    item.get("check_interval", default_interval),
+                    f"{prefix}.check_interval",
+                ),
+                timeout=_as_positive_int(
+                    item.get("timeout", default_timeout),
+                    f"{prefix}.timeout",
+                ),
+                expected_status_codes=_as_status_codes(
+                    item.get("expected_status_codes", list(default_codes)),
+                    f"{prefix}.expected_status_codes",
+                ),
                 expected_json=expected_json,
-                follow_redirects=follow_redirects,
-                failure_threshold=failure_threshold,
+                expected_content=expected_content,
+                follow_redirects=_as_bool(
+                    item.get("follow_redirects", default_follow),
+                    f"{prefix}.follow_redirects",
+                ),
+                failure_threshold=_as_positive_int(
+                    item.get("failure_threshold", default_threshold),
+                    f"{prefix}.failure_threshold",
+                ),
+                recovery_threshold=_as_positive_int(
+                    item.get("recovery_threshold", default_recovery),
+                    f"{prefix}.recovery_threshold",
+                ),
+                max_response_time_ms=_as_optional_positive_number(
+                    item.get("max_response_time_ms", default_max_rt),
+                    f"{prefix}.max_response_time_ms",
+                ),
+                monitor_ssl=_as_bool(
+                    item.get("monitor_ssl", default_monitor_ssl),
+                    f"{prefix}.monitor_ssl",
+                ),
+                notifications_enabled=_as_bool(
+                    item.get("notifications_enabled", default_notifications),
+                    f"{prefix}.notifications_enabled",
+                ),
             )
         )
 
-    return endpoints
+    additional: list[CertificateTarget] = []
+    extra = raw.get("additional_certificates") or []
+    if not isinstance(extra, list):
+        raise ConfigValidationError("additional_certificates must be a list")
+    for index, item in enumerate(extra):
+        prefix = f"additional_certificates[{index}]"
+        if not isinstance(item, dict):
+            raise ConfigValidationError(f"{prefix} must be an object")
+        host = item.get("host")
+        port = item.get("port", 443)
+        if not isinstance(host, str) or not host.strip():
+            raise ConfigValidationError(f"{prefix}.host must be a non-empty string")
+        if isinstance(port, bool) or not isinstance(port, int) or port <= 0:
+            raise ConfigValidationError(f"{prefix}.port must be a positive integer")
+        additional.append(
+            CertificateTarget(host=host.strip(), port=port, source="additional")
+        )
+
+    systemd_services: list[str] = []
+    units = raw.get("systemd_services") or []
+    if not isinstance(units, list):
+        raise ConfigValidationError("systemd_services must be a list")
+    for index, item in enumerate(units):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigValidationError(
+                f"systemd_services[{index}] must be a non-empty string"
+            )
+        systemd_services.append(item.strip())
+
+    return EndpointsConfig(
+        endpoints=endpoints,
+        additional_certificates=additional,
+        systemd_services=systemd_services,
+    )
 
 
 def _json_matches(expected: dict[str, Any], actual: Any) -> bool:
-    """Return True when actual contains at least the expected key/value pairs."""
-
     if not isinstance(actual, dict):
         return False
     for key, value in expected.items():
@@ -362,26 +443,34 @@ def _json_matches(expected: dict[str, Any], actual: Any) -> bool:
     return True
 
 
+def classify_http_status(status_code: int, expected: tuple[int, ...]) -> str:
+    if status_code in expected:
+        return "ok"
+    if 400 <= status_code < 500:
+        return "http_4xx"
+    if 500 <= status_code < 600:
+        return "http_5xx"
+    return "unexpected_status"
+
+
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: N802
         return None
 
 
 class HealthMonitorService:
-    """Performs HTTP health checks and tracks per-endpoint state transitions.
-
-    Scheduling, thread pools, and process lifecycle belong in the Application
-    controller — this service only checks, updates state, and reloads config.
-    """
+    """HTTP health checks, state machine, incidents. Scheduling stays in Application."""
 
     def __init__(
         self,
         config_path: str,
+        storage: Optional[Any] = None,
         transition_callback: Optional[
             Callable[[HealthTransitionEvent], None]
         ] = None,
     ):
         self.config_path = config_path
+        self.storage = storage
         self.transition_callback = transition_callback
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
 
@@ -390,10 +479,16 @@ class HealthMonitorService:
         self._fingerprints: dict[str, tuple] = {}
         self._config_mtime: Optional[float] = None
         self._config_loaded = False
+        self.additional_certificates: list[CertificateTarget] = []
+        self.systemd_services: list[str] = []
+        self._config_listeners: list[Callable[[], None]] = []
 
     @property
     def config_loaded(self) -> bool:
         return self._config_loaded
+
+    def add_config_listener(self, callback: Callable[[], None]) -> None:
+        self._config_listeners.append(callback)
 
     def get_endpoints(self, enabled_only: bool = True) -> list[Endpoint]:
         endpoints = list(self._endpoints.values())
@@ -410,21 +505,36 @@ class HealthMonitorService:
     def get_all_health(self) -> dict[str, EndpointHealth]:
         return dict(self._health)
 
-    def load_config(self) -> list[Endpoint]:
-        """Load and apply configuration from disk. Raises on invalid config."""
+    def ssl_targets(self) -> list[CertificateTarget]:
+        targets: dict[tuple[str, int], CertificateTarget] = {}
+        for endpoint in self.get_endpoints(enabled_only=True):
+            if not endpoint.monitor_ssl:
+                continue
+            parsed = urlparse(endpoint.url)
+            if parsed.scheme != "https":
+                continue
+            host = parsed.hostname
+            if not host:
+                continue
+            port = parsed.port or 443
+            targets[(host, port)] = CertificateTarget(
+                host=host, port=port, source="endpoint"
+            )
+        for item in self.additional_certificates:
+            targets[(item.host, item.port)] = item
+        return list(targets.values())
 
+    def load_config(self) -> EndpointsConfig:
         with open(self.config_path, encoding="utf-8") as handle:
             raw = json.load(handle)
-
-        endpoints = validate_and_parse_config(raw)
+        parsed = validate_and_parse_config(raw)
         mtime = os.path.getmtime(self.config_path)
-        self._apply_endpoints(endpoints, mtime)
+        self._apply_config(parsed, mtime)
         self._config_loaded = True
-        return endpoints
+        self._restore_from_storage()
+        return parsed
 
     def reload_config_if_changed(self) -> bool:
-        """Reload when config mtime changes. Keep last valid config on errors."""
-
         try:
             mtime = os.path.getmtime(self.config_path)
         except OSError as error:
@@ -441,26 +551,99 @@ class HealthMonitorService:
         try:
             with open(self.config_path, encoding="utf-8") as handle:
                 raw = json.load(handle)
-            endpoints = validate_and_parse_config(raw)
+            parsed = validate_and_parse_config(raw)
         except (OSError, json.JSONDecodeError, ConfigValidationError) as error:
             logger.error(
                 "Health config validation failed; keeping last valid config: %s",
                 error,
             )
-            # Advance mtime so we do not spam the same invalid file every tick
-            # until it changes again.
             self._config_mtime = mtime
             return False
 
-        self._apply_endpoints(endpoints, mtime)
+        self._apply_config(parsed, mtime)
         logger.info("Health config reloaded from %s", self.config_path)
+        for listener in self._config_listeners:
+            try:
+                listener()
+            except Exception as error:  # noqa: BLE001
+                logger.error("Config listener failed: %s", error)
         return True
 
-    def _apply_endpoints(
-        self, endpoints: list[Endpoint], mtime: float
-    ) -> None:
+    def _restore_from_storage(self) -> None:
+        if self.storage is None:
+            return
+        try:
+            for row in self.storage.load_endpoint_health_rows():
+                endpoint_id = row["endpoint_id"]
+                if endpoint_id not in self._health:
+                    continue
+                health = self._health[endpoint_id]
+                health.state = HealthState(row["state"])
+                health.consecutive_failures = row["consecutive_failures"]
+                health.consecutive_successes = row["consecutive_successes"]
+                health.total_checks = row["total_checks"]
+                health.total_successes = row["total_successes"]
+                health.total_failures = row["total_failures"]
+                health.avg_response_time_ms = row["avg_response_time_ms"]
+                health.min_response_time_ms = row["min_response_time_ms"]
+                health.max_response_time_ms = row["max_response_time_ms"]
+                health._response_time_sum_ms = (
+                    row["response_time_sum_ms"] or 0.0
+                )
+                if row["last_check_json"]:
+                    payload = json.loads(row["last_check_json"])
+                    checked_at = datetime.fromisoformat(payload["checked_at"])
+                    health.last_check = HealthCheckResult(
+                        endpoint_id=payload["endpoint_id"],
+                        success=payload["success"],
+                        status_code=payload.get("status_code"),
+                        response_time_ms=payload.get("response_time_ms"),
+                        error_type=payload.get("error_type"),
+                        error_message=payload.get("error_message"),
+                        checked_at=checked_at,
+                    )
+                health.last_success_at = (
+                    datetime.fromisoformat(row["last_success_at"])
+                    if row["last_success_at"]
+                    else None
+                )
+                health.last_failure_at = (
+                    datetime.fromisoformat(row["last_failure_at"])
+                    if row["last_failure_at"]
+                    else None
+                )
+                health.outage_started_at = (
+                    datetime.fromisoformat(row["outage_started_at"])
+                    if row["outage_started_at"]
+                    else None
+                )
+                health.recovered_at = (
+                    datetime.fromisoformat(row["recovered_at"])
+                    if row["recovered_at"]
+                    else None
+                )
+                health.active_incident_id = row["active_incident_id"]
+
+            for incident in self.storage.get_active_incidents():
+                endpoint_id = incident["endpoint_id"]
+                health = self._health.get(endpoint_id)
+                if health is None:
+                    continue
+                health.active_incident_id = incident["id"]
+                if health.outage_started_at is None:
+                    health.outage_started_at = datetime.fromisoformat(
+                        incident["started_at"]
+                    )
+            logger.info("Restored health state and active incidents from SQLite")
+        except Exception as error:  # noqa: BLE001
+            logger.error(
+                "Failed to restore health state from storage (DNS continues): %s",
+                error,
+            )
+
+    def _apply_config(self, parsed: EndpointsConfig, mtime: float) -> None:
         previous_ids = set(self._endpoints)
-        next_map = {endpoint.id: endpoint for endpoint in endpoints}
+        next_map = {endpoint.id: endpoint for endpoint in parsed.endpoints}
         next_ids = set(next_map)
 
         added = sorted(next_ids - previous_ids)
@@ -477,38 +660,38 @@ class HealthMonitorService:
                 state_resets.append(endpoint_id)
 
         for endpoint_id in removed:
+            self._abandon_endpoint(endpoint_id, reason="removed")
             self._endpoints.pop(endpoint_id, None)
             self._health.pop(endpoint_id, None)
             self._fingerprints.pop(endpoint_id, None)
+            if self.storage is not None:
+                try:
+                    self.storage.delete_endpoint(endpoint_id)
+                except Exception as error:  # noqa: BLE001
+                    logger.error("Storage delete endpoint failed: %s", error)
             logger.info("Health endpoint removed: %s", endpoint_id)
 
-        for endpoint in endpoints:
+        for endpoint in parsed.endpoints:
             previous = self._endpoints.get(endpoint.id)
             self._endpoints[endpoint.id] = endpoint
             fingerprint = endpoint.validation_fingerprint()
 
-            if endpoint.id not in self._health:
-                self._health[endpoint.id] = EndpointHealth(
-                    endpoint_id=endpoint.id
-                )
-                self._fingerprints[endpoint.id] = fingerprint
-                if endpoint.enabled:
-                    logger.info(
-                        "Health endpoint added: %s (%s)",
-                        endpoint.id,
-                        endpoint.url,
-                    )
-                else:
-                    logger.info(
-                        "Health endpoint added (disabled): %s",
-                        endpoint.id,
-                    )
-                continue
+            if previous is not None and previous.enabled and not endpoint.enabled:
+                self._abandon_endpoint(endpoint.id, reason="disabled")
 
-            if self._fingerprints.get(endpoint.id) != fingerprint:
-                self._health[endpoint.id] = EndpointHealth(
-                    endpoint_id=endpoint.id
+            if endpoint.id not in self._health:
+                self._health[endpoint.id] = EndpointHealth(endpoint_id=endpoint.id)
+                self._fingerprints[endpoint.id] = fingerprint
+                logger.info(
+                    "Health endpoint added%s: %s (%s)",
+                    "" if endpoint.enabled else " (disabled)",
+                    endpoint.id,
+                    endpoint.url,
                 )
+            elif self._fingerprints.get(endpoint.id) != fingerprint:
+                # Keep active incident abandoned then reset
+                self._abandon_endpoint(endpoint.id, reason="criteria_changed")
+                self._health[endpoint.id] = EndpointHealth(endpoint_id=endpoint.id)
                 self._fingerprints[endpoint.id] = fingerprint
                 logger.info(
                     "Health endpoint criteria changed; state reset: %s",
@@ -524,6 +707,15 @@ class HealthMonitorService:
                 logger.info("Health endpoint updated: %s", endpoint.id)
 
             self._fingerprints[endpoint.id] = fingerprint
+            if self.storage is not None:
+                try:
+                    self.storage.upsert_endpoint(endpoint)
+                except Exception as error:  # noqa: BLE001
+                    logger.error("Storage upsert endpoint failed: %s", error)
+
+        self.additional_certificates = list(parsed.additional_certificates)
+        self.systemd_services = list(parsed.systemd_services)
+        self._config_mtime = mtime
 
         if added or removed or updated or state_resets:
             logger.info(
@@ -534,13 +726,29 @@ class HealthMonitorService:
                 len(state_resets),
             )
 
-        self._config_mtime = mtime
+    def _abandon_endpoint(self, endpoint_id: str, reason: str) -> None:
+        """Close active incidents without treating as recovery."""
+
+        health = self._health.get(endpoint_id)
+        if health is None or health.active_incident_id is None:
+            return
+        if self.storage is not None:
+            try:
+                self.storage.close_incident(
+                    health.active_incident_id,
+                    datetime.now(timezone.utc),
+                    close_reason=reason,
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed to close abandoned incident: %s", error)
+        health.active_incident_id = None
+        health.outage_started_at = None
+        # Do not emit RECOVERED transition
 
     def check_endpoint(self, endpoint: Endpoint) -> HealthCheckResult:
-        """Perform a single HTTP GET health check for the endpoint."""
-
         started = time.perf_counter()
         status_code: Optional[int] = None
+        body = b""
 
         try:
             request = Request(
@@ -571,188 +779,202 @@ class HealthMonitorService:
                     body = response.read()
 
             response_time_ms = (time.perf_counter() - started) * 1000.0
-
-            if status_code not in endpoint.expected_status_codes:
-                return HealthCheckResult(
-                    endpoint_id=endpoint.id,
-                    success=False,
-                    status_code=status_code,
-                    response_time_ms=response_time_ms,
-                    error_type="http",
-                    error_message=(
-                        f"Unexpected status {status_code}; "
-                        f"expected {list(endpoint.expected_status_codes)}"
-                    ),
-                )
-
-            if endpoint.expected_json is not None:
-                try:
-                    payload = json.loads(body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    return HealthCheckResult(
-                        endpoint_id=endpoint.id,
-                        success=False,
-                        status_code=status_code,
-                        response_time_ms=response_time_ms,
-                        error_type="json",
-                        error_message=f"Invalid JSON response: {error}",
-                    )
-                if not _json_matches(endpoint.expected_json, payload):
-                    return HealthCheckResult(
-                        endpoint_id=endpoint.id,
-                        success=False,
-                        status_code=status_code,
-                        response_time_ms=response_time_ms,
-                        error_type="json",
-                        error_message=(
-                            "JSON response did not match expected_json"
-                        ),
-                    )
-
-            return HealthCheckResult(
-                endpoint_id=endpoint.id,
-                success=True,
-                status_code=status_code,
-                response_time_ms=response_time_ms,
-                error_type=None,
-                error_message=None,
+            return self._validate_response(
+                endpoint, status_code, body, response_time_ms
             )
 
         except HTTPError as error:
             response_time_ms = (time.perf_counter() - started) * 1000.0
             status_code = error.code
+            body = error.read() if hasattr(error, "read") else b""
             if status_code in endpoint.expected_status_codes:
-                # Rare but allowed (e.g. expecting 401). Still may need JSON.
-                body = error.read() if hasattr(error, "read") else b""
-                if endpoint.expected_json is not None:
-                    try:
-                        payload = json.loads(body.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as json_error:
-                        return HealthCheckResult(
-                            endpoint_id=endpoint.id,
-                            success=False,
-                            status_code=status_code,
-                            response_time_ms=response_time_ms,
-                            error_type="json",
-                            error_message=f"Invalid JSON response: {json_error}",
-                        )
-                    if not _json_matches(endpoint.expected_json, payload):
-                        return HealthCheckResult(
-                            endpoint_id=endpoint.id,
-                            success=False,
-                            status_code=status_code,
-                            response_time_ms=response_time_ms,
-                            error_type="json",
-                            error_message=(
-                                "JSON response did not match expected_json"
-                            ),
-                        )
-                return HealthCheckResult(
-                    endpoint_id=endpoint.id,
-                    success=True,
-                    status_code=status_code,
-                    response_time_ms=response_time_ms,
-                    error_type=None,
-                    error_message=None,
+                return self._validate_response(
+                    endpoint, status_code, body, response_time_ms
                 )
+            error_type = classify_http_status(
+                status_code, endpoint.expected_status_codes
+            )
             return HealthCheckResult(
                 endpoint_id=endpoint.id,
                 success=False,
                 status_code=status_code,
                 response_time_ms=response_time_ms,
-                error_type="http",
-                error_message=f"HTTP error {status_code}: {error.reason}",
+                error_type=error_type,
+                error_message=f"HTTP {status_code}: {error.reason}",
             )
 
         except ssl.SSLError as error:
-            response_time_ms = (time.perf_counter() - started) * 1000.0
             return HealthCheckResult(
                 endpoint_id=endpoint.id,
                 success=False,
                 status_code=None,
-                response_time_ms=response_time_ms,
+                response_time_ms=(time.perf_counter() - started) * 1000.0,
                 error_type="ssl",
                 error_message=str(error),
             )
-
-        except socket.timeout as error:
-            response_time_ms = (time.perf_counter() - started) * 1000.0
+        except (socket.timeout, TimeoutError) as error:
             return HealthCheckResult(
                 endpoint_id=endpoint.id,
                 success=False,
                 status_code=None,
-                response_time_ms=response_time_ms,
+                response_time_ms=(time.perf_counter() - started) * 1000.0,
                 error_type="timeout",
                 error_message=str(error) or "Connection timed out",
             )
-
-        except TimeoutError as error:
-            response_time_ms = (time.perf_counter() - started) * 1000.0
-            return HealthCheckResult(
-                endpoint_id=endpoint.id,
-                success=False,
-                status_code=None,
-                response_time_ms=response_time_ms,
-                error_type="timeout",
-                error_message=str(error) or "Connection timed out",
-            )
-
         except URLError as error:
-            response_time_ms = (time.perf_counter() - started) * 1000.0
-            reason = error.reason
-            error_type = "connection"
-            message = str(reason)
+            return self._classify_url_error(
+                endpoint.id, error, (time.perf_counter() - started) * 1000.0
+            )
+        except OSError as error:
+            return self._classify_os_error(
+                endpoint.id, error, (time.perf_counter() - started) * 1000.0
+            )
 
-            if isinstance(reason, socket.timeout) or isinstance(
-                reason, TimeoutError
-            ):
-                error_type = "timeout"
-            elif isinstance(reason, ssl.SSLError):
-                error_type = "ssl"
-            elif isinstance(reason, socket.gaierror):
-                error_type = "dns"
-            elif isinstance(reason, OSError):
-                errno = getattr(reason, "errno", None)
-                # Common DNS / name resolution errno values
-                if errno in {socket.EAI_NONAME, socket.EAI_AGAIN} or (
-                    isinstance(message, str)
-                    and "name or service not known" in message.lower()
-                ):
-                    error_type = "dns"
-                elif "timed out" in message.lower():
-                    error_type = "timeout"
-
+    def _validate_response(
+        self,
+        endpoint: Endpoint,
+        status_code: int,
+        body: bytes,
+        response_time_ms: float,
+    ) -> HealthCheckResult:
+        if status_code not in endpoint.expected_status_codes:
             return HealthCheckResult(
                 endpoint_id=endpoint.id,
                 success=False,
-                status_code=None,
+                status_code=status_code,
                 response_time_ms=response_time_ms,
-                error_type=error_type,
-                error_message=message,
+                error_type=classify_http_status(
+                    status_code, endpoint.expected_status_codes
+                ),
+                error_message=(
+                    f"Unexpected status {status_code}; "
+                    f"expected {list(endpoint.expected_status_codes)}"
+                ),
             )
 
-        except OSError as error:
-            response_time_ms = (time.perf_counter() - started) * 1000.0
-            error_type = "connection"
-            message = str(error)
-            if isinstance(error, socket.gaierror):
+        if endpoint.expected_json is not None:
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                return HealthCheckResult(
+                    endpoint_id=endpoint.id,
+                    success=False,
+                    status_code=status_code,
+                    response_time_ms=response_time_ms,
+                    error_type="json",
+                    error_message=f"Invalid JSON response: {error}",
+                )
+            if not _json_matches(endpoint.expected_json, payload):
+                return HealthCheckResult(
+                    endpoint_id=endpoint.id,
+                    success=False,
+                    status_code=status_code,
+                    response_time_ms=response_time_ms,
+                    error_type="json",
+                    error_message="JSON response did not match expected_json",
+                )
+
+        if endpoint.expected_content is not None:
+            try:
+                text = body.decode("utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                text = ""
+            if endpoint.expected_content not in text:
+                return HealthCheckResult(
+                    endpoint_id=endpoint.id,
+                    success=False,
+                    status_code=status_code,
+                    response_time_ms=response_time_ms,
+                    error_type="content",
+                    error_message="Response missing expected_content",
+                )
+
+        if (
+            endpoint.max_response_time_ms is not None
+            and response_time_ms > endpoint.max_response_time_ms
+        ):
+            return HealthCheckResult(
+                endpoint_id=endpoint.id,
+                success=False,
+                status_code=status_code,
+                response_time_ms=response_time_ms,
+                error_type="slow",
+                error_message=(
+                    f"Response too slow ({response_time_ms:.1f}ms > "
+                    f"{endpoint.max_response_time_ms}ms)"
+                ),
+            )
+
+        return HealthCheckResult(
+            endpoint_id=endpoint.id,
+            success=True,
+            status_code=status_code,
+            response_time_ms=response_time_ms,
+            error_type=None,
+            error_message=None,
+        )
+
+    def _classify_url_error(
+        self, endpoint_id: str, error: URLError, response_time_ms: float
+    ) -> HealthCheckResult:
+        reason = error.reason
+        message = str(reason)
+        error_type = "connection"
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            error_type = "timeout"
+        elif isinstance(reason, ssl.SSLError):
+            error_type = "ssl"
+        elif isinstance(reason, socket.gaierror):
+            error_type = "dns"
+        elif isinstance(reason, ConnectionRefusedError) or (
+            isinstance(reason, OSError)
+            and getattr(reason, "errno", None) == errno.ECONNREFUSED
+        ):
+            error_type = "refused"
+        elif isinstance(reason, OSError):
+            errno_value = getattr(reason, "errno", None)
+            if errno_value in {socket.EAI_NONAME, socket.EAI_AGAIN} or (
+                "name or service not known" in message.lower()
+            ):
                 error_type = "dns"
             elif "timed out" in message.lower():
                 error_type = "timeout"
-            return HealthCheckResult(
-                endpoint_id=endpoint.id,
-                success=False,
-                status_code=None,
-                response_time_ms=response_time_ms,
-                error_type=error_type,
-                error_message=message,
-            )
+            elif errno_value == errno.ECONNREFUSED:
+                error_type = "refused"
+        return HealthCheckResult(
+            endpoint_id=endpoint_id,
+            success=False,
+            status_code=None,
+            response_time_ms=response_time_ms,
+            error_type=error_type,
+            error_message=message,
+        )
+
+    def _classify_os_error(
+        self, endpoint_id: str, error: OSError, response_time_ms: float
+    ) -> HealthCheckResult:
+        message = str(error)
+        error_type = "connection"
+        if isinstance(error, socket.gaierror):
+            error_type = "dns"
+        elif isinstance(error, ConnectionRefusedError) or getattr(
+            error, "errno", None
+        ) == errno.ECONNREFUSED:
+            error_type = "refused"
+        elif "timed out" in message.lower():
+            error_type = "timeout"
+        return HealthCheckResult(
+            endpoint_id=endpoint_id,
+            success=False,
+            status_code=None,
+            response_time_ms=response_time_ms,
+            error_type=error_type,
+            error_message=message,
+        )
 
     def apply_result(
         self, endpoint: Endpoint, result: HealthCheckResult
     ) -> Optional[HealthTransitionEvent]:
-        """Update health stats from a check result and emit transition events."""
-
         health = self._health.get(endpoint.id)
         if health is None:
             health = EndpointHealth(endpoint_id=endpoint.id)
@@ -778,6 +1000,20 @@ class HealthMonitorService:
             ):
                 health.max_response_time_ms = result.response_time_ms
 
+        if self.storage is not None:
+            try:
+                self.storage.record_health_check(
+                    endpoint.id,
+                    result.success,
+                    result.status_code,
+                    result.response_time_ms,
+                    result.error_type,
+                    result.error_message,
+                    result.checked_at,
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed to persist health check: %s", error)
+
         event: Optional[HealthTransitionEvent] = None
         now = result.checked_at
 
@@ -787,38 +1023,67 @@ class HealthMonitorService:
             health.consecutive_failures = 0
             health.last_success_at = now
 
-            if previous_state == HealthState.DOWN:
-                duration = health.outage_duration_seconds(at=now)
-                health.state = HealthState.HEALTHY
-                health.recovered_at = now
-                health.outage_started_at = None
-                event = HealthTransitionEvent(
-                    endpoint_id=endpoint.id,
-                    endpoint_name=endpoint.name,
-                    event_type=TransitionType.RECOVERED,
-                    previous_state=previous_state,
-                    new_state=health.state,
-                    timestamp=now,
-                    message=(
-                        f"{endpoint.name} recovered"
-                        + (
-                            f" after {duration:.0f}s"
-                            if duration is not None
-                            else ""
+            if previous_state in {HealthState.DOWN, HealthState.DEGRADED}:
+                if (
+                    health.consecutive_successes
+                    >= endpoint.recovery_threshold
+                ):
+                    duration = health.outage_duration_seconds(at=now)
+                    incident_id = health.active_incident_id
+                    if (
+                        self.storage is not None
+                        and incident_id is not None
+                    ):
+                        try:
+                            self.storage.close_incident(
+                                incident_id, now, close_reason="recovered"
+                            )
+                        except Exception as error:  # noqa: BLE001
+                            logger.error(
+                                "Failed to close recovered incident: %s", error
+                            )
+                    was_down = previous_state == HealthState.DOWN
+                    health.state = HealthState.HEALTHY
+                    health.recovered_at = now
+                    health.outage_started_at = None
+                    health.active_incident_id = None
+                    if was_down or previous_state == HealthState.DEGRADED:
+                        event = HealthTransitionEvent(
+                            endpoint_id=endpoint.id,
+                            endpoint_name=endpoint.name,
+                            event_type=TransitionType.RECOVERED,
+                            previous_state=previous_state,
+                            new_state=health.state,
+                            timestamp=now,
+                            message=(
+                                f"{endpoint.name} recovered"
+                                + (
+                                    f" after {duration:.0f}s"
+                                    if duration is not None
+                                    else ""
+                                )
+                            ),
+                            outage_duration_seconds=duration,
+                            result=result,
+                            incident_id=incident_id,
+                            notifications_enabled=endpoint.notifications_enabled,
                         )
-                    ),
-                    outage_duration_seconds=duration,
-                    result=result,
-                )
-                logger.info(
-                    "RECOVERY: %s is healthy again%s",
-                    endpoint.name,
-                    (
-                        f" (outage {duration:.0f}s)"
-                        if duration is not None
-                        else ""
-                    ),
-                )
+                        logger.info(
+                            "RECOVERY: %s is healthy again%s",
+                            endpoint.name,
+                            (
+                                f" (outage {duration:.0f}s)"
+                                if duration is not None
+                                else ""
+                            ),
+                        )
+                else:
+                    logger.debug(
+                        "Recovery progress %s (%s/%s)",
+                        endpoint.name,
+                        health.consecutive_successes,
+                        endpoint.recovery_threshold,
+                    )
             else:
                 health.state = HealthState.HEALTHY
                 logger.debug(
@@ -833,13 +1098,43 @@ class HealthMonitorService:
             health.consecutive_successes = 0
             health.last_failure_at = now
 
+            # Incident starts at first failed check
+            if health.active_incident_id is None:
+                health.outage_started_at = now
+                if self.storage is not None:
+                    try:
+                        health.active_incident_id = self.storage.open_incident(
+                            endpoint.id,
+                            now,
+                            result.error_type,
+                            result.error_message,
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error("Failed to open incident: %s", error)
+            elif self.storage is not None:
+                try:
+                    self.storage.update_incident(
+                        health.active_incident_id,
+                        failure_count=health.consecutive_failures,
+                        failure_type=result.error_type,
+                        last_error=result.error_message,
+                    )
+                except Exception as error:  # noqa: BLE001
+                    logger.error("Failed to update incident: %s", error)
+
             if health.consecutive_failures >= endpoint.failure_threshold:
                 if previous_state != HealthState.DOWN:
                     health.state = HealthState.DOWN
-                    health.outage_started_at = (
-                        health.outage_started_at or now
-                    )
-                    health.recovered_at = None
+                    if self.storage is not None and health.active_incident_id:
+                        try:
+                            self.storage.update_incident(
+                                health.active_incident_id,
+                                confirmed_down_at=now,
+                            )
+                        except Exception as error:  # noqa: BLE001
+                            logger.error(
+                                "Failed to mark incident confirmed: %s", error
+                            )
                     event = HealthTransitionEvent(
                         endpoint_id=endpoint.id,
                         endpoint_name=endpoint.name,
@@ -853,6 +1148,8 @@ class HealthMonitorService:
                             f"{result.error_message}"
                         ),
                         result=result,
+                        incident_id=health.active_incident_id,
+                        notifications_enabled=endpoint.notifications_enabled,
                     )
                     logger.error(
                         "OUTAGE: %s is DOWN (%s) after %s consecutive failures",
@@ -861,7 +1158,6 @@ class HealthMonitorService:
                         health.consecutive_failures,
                     )
                 else:
-                    # Already DOWN — no repeated outage events.
                     logger.debug(
                         "Still DOWN %s (%s): %s",
                         endpoint.name,
@@ -885,38 +1181,34 @@ class HealthMonitorService:
                             f"{result.error_message}"
                         ),
                         result=result,
-                    )
-                    logger.warning(
-                        "Temporary failure for %s (%s/%s): %s",
-                        endpoint.name,
-                        health.consecutive_failures,
-                        endpoint.failure_threshold,
-                        result.error_message,
+                        incident_id=health.active_incident_id,
+                        notifications_enabled=endpoint.notifications_enabled,
                     )
                 else:
                     health.state = HealthState.DEGRADED
-                    logger.warning(
-                        "Temporary failure for %s (%s/%s): %s",
-                        endpoint.name,
-                        health.consecutive_failures,
-                        endpoint.failure_threshold,
-                        result.error_message,
-                    )
+                logger.warning(
+                    "Temporary failure for %s (%s/%s): %s",
+                    endpoint.name,
+                    health.consecutive_failures,
+                    endpoint.failure_threshold,
+                    result.error_message,
+                )
+
+        if self.storage is not None:
+            try:
+                self.storage.save_endpoint_health(health)
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed to persist endpoint health: %s", error)
 
         if event is not None and self.transition_callback is not None:
             try:
                 self.transition_callback(event)
-            except Exception as error:  # noqa: BLE001 — never break health loop
-                logger.error(
-                    "Health transition callback failed: %s",
-                    error,
-                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Health transition callback failed: %s", error)
 
         return event
 
     def run_check(self, endpoint_id: str) -> Optional[HealthCheckResult]:
-        """Look up endpoint by id, check it, and apply the result."""
-
         endpoint = self._endpoints.get(endpoint_id)
         if endpoint is None or not endpoint.enabled:
             return None

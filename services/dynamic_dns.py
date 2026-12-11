@@ -13,11 +13,12 @@ logger = logging.getLogger(__name__)
 
 class DynamicDNSService:
 
-    def __init__(self):
+    def __init__(self, on_ip_change=None):
         self.api_token = os.environ["CLOUDFLARE_API_TOKEN"]
         self.zone_id = os.environ["CLOUDFLARE_ZONE_ID"]
         self.record_id = os.environ["CLOUDFLARE_RECORD_ID"]
         self.record_name = os.environ["CLOUDFLARE_RECORD_NAME"]
+        self.on_ip_change = on_ip_change
 
         self.check_interval = int(
             os.getenv("DDNS_CHECK_INTERVAL", "60")
@@ -133,3 +134,9 @@ class DynamicDNSService:
         )
 
         self.update_dns_record(public_ip)
+
+        if self.on_ip_change is not None:
+            try:
+                self.on_ip_change(dns_ip, public_ip)
+            except Exception as error:  # noqa: BLE001
+                logger.error("IP change callback failed: %s", error)

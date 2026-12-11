@@ -1,61 +1,69 @@
 # Dynamic DNS
 
-A lightweight Python service that automatically updates Cloudflare DNS records when a server's public IP address changes. Designed for self-hosted websites, APIs, and Raspberry Pi servers.
+A lightweight Python service that updates Cloudflare DNS when a public IP changes, and optionally monitors website/API health, SSL certificates, and local systemd units on a Raspberry Pi.
 
 ## Features
 
-- Automatic public IPv4 detection and DNS updates
-- Cloudflare API integration
-- Website and API health monitoring (config-driven, hot-reload)
-- Configurable check intervals
-- Automatic error recovery
-- Modular service architecture
-- Systemd integration
-- Git-based deployment over SSH
+- Automatic public IPv4 detection and Cloudflare DNS updates
+- Config-driven HTTP health checks with hot reload
+- SQLite persistence for checks, incidents, certificates, and notification outbox
+- SSL certificate expiry/renewal monitoring
+- Optional SMTP alerts (Zoho-compatible) and daily reports (America/New_York by default)
+- Optional read-only systemd unit monitoring (no auto-restart)
+- Systemd integration and git-based SSH deploy
 
 ## Setup
 
-Install dependencies:
-
 ```bash
 pip install -r requirements.txt
+cp .env.example .env
+# Optional monitoring:
+cp config/endpoints.example.json config/endpoints.json
+cp config/monitoring.example.json config/monitoring.json
 ```
 
-Copy `.env.example` to `.env` and configure your Cloudflare credentials.
-
-For health monitoring, copy `config/endpoints.example.json` to `config/endpoints.json` and edit your targets. Production `endpoints.json` is gitignored. If the file is missing or invalid at startup, DNS keeps running.
-
-Run the application:
+Run:
 
 ```bash
 python main.py
 ```
 
-Run unit tests:
+CLI helpers (no production side effects beyond optional SMTP):
+
+```bash
+python main.py test-email
+python main.py report-preview
+python main.py report-preview --date 2026-03-08
+```
+
+Tests:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-## Health monitoring
+## Monitoring notes
 
-Endpoints are defined in JSON (`HEALTH_CONFIG_PATH`). Defaults apply unless overridden per endpoint. The app reloads the file when its mtime changes (`HEALTH_CONFIG_RELOAD_INTERVAL`)—add, remove, enable, or disable sites without restarting. Checks run concurrently in a bounded thread pool and never block DNS updates.
+- `config/endpoints.json` and `config/monitoring.json` are gitignored private configs.
+- Relative paths resolve against the app directory.
+- Missing/invalid health config or SQLite issues log errors and leave DNS running.
+- Notifications require SMTP env vars; without them the app still monitors and queues nothing deliverable.
+- Daily reports use the previous calendar day in `REPORT_TIMEZONE` / monitoring settings (DST-aware).
 
 ## Deployment
-
-Configure `deploy.sh` with your remote server details, then run:
 
 ```bash
 ./deploy.sh
 ```
 
-The deployment script handles repository updates, dependency installation, and systemd service management. It creates `config/` on the remote and copies an initial `endpoints.json` only when the remote file does not already exist (never overwrites production config).
+Deploy preserves remote `.env`, `endpoints.json`, `monitoring.json`, and the SQLite database. It creates `config/` and `data/`, initializes schema safely, and never wipes history.
+
+To enable email later on an existing host: add `SMTP_*` / `EMAIL_*` to remote `.env` (`chmod 600`), copy `monitoring.example.json` if needed, then `sudo systemctl restart dynamic-dns`.
 
 ## Roadmap
 
-- SSL certificate expiration monitoring
-- Email outage and recovery notifications
-- Automated testing and CI/CD
+- Richer notification templates / more transports
+- Automated CI
 
 ## Author
 
