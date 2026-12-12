@@ -223,3 +223,157 @@ def health_check_dict(row: Any) -> dict[str, Any]:
         "error_message": data.get("error_message"),
         "checked_at": data.get("checked_at"),
     }
+
+
+def normalize_health_state(state: Any) -> str:
+    """Return uppercase HealthState-like token (HEALTHY|DEGRADED|DOWN|UNKNOWN)."""
+
+    if state is None:
+        return "UNKNOWN"
+    text = str(state).strip().upper()
+    aliases = {
+        "OK": "HEALTHY",
+        "UP": "HEALTHY",
+        "RUNNING": "HEALTHY",
+        "UNHEALTHY": "DOWN",
+        "CRITICAL": "DOWN",
+        "FAILED": "DOWN",
+        "WARNING": "DEGRADED",
+    }
+    return aliases.get(text, text or "UNKNOWN")
+
+
+def count_endpoint_health(endpoint_payloads: list[dict[str, Any]]) -> dict[str, int]:
+    """Overview card counters. Case-insensitive; HEALTHY/DEGRADED/DOWN/UNKNOWN."""
+
+    healthy = 0
+    degraded = 0
+    unhealthy = 0
+    unknown = 0
+    for item in endpoint_payloads:
+        state = normalize_health_state((item.get("health") or {}).get("state"))
+        if state == "HEALTHY":
+            healthy += 1
+        elif state == "DEGRADED":
+            degraded += 1
+        elif state == "DOWN":
+            unhealthy += 1
+        else:
+            unknown += 1
+    return {
+        "endpoints": len(endpoint_payloads),
+        "endpoints_healthy": healthy,
+        "endpoints_degraded": degraded,
+        "endpoints_unhealthy": unhealthy,
+        "endpoints_unknown": unknown,
+    }
+
+
+def _as_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:  # NaN
+        return None
+    return number
+
+
+def extract_chartable_metric(
+    metric_group: str, payload: Any
+) -> dict[str, Optional[float]]:
+    """Flatten nested sample payloads into chart-friendly numeric fields.
+
+    Collectors historically stored ``{"value": {"percent": N}}``. Frontends
+    may read top-level ``percent`` / ``percent_avg`` / ``cpu_percent``.
+    """
+
+    data = payload if isinstance(payload, dict) else {}
+    nested = data.get("value") if isinstance(data.get("value"), dict) else {}
+
+    def pick(*keys: str) -> Optional[float]:
+        for key in keys:
+            for source in (data, nested):
+                if key in source:
+                    number = _as_float(source.get(key))
+                    if number is not None:
+                        return number
+        return None
+
+    percent = pick("percent", "percent_avg", "used_percent", "capacity_percent")
+    percent_avg = pick("percent_avg")
+    percent_min = pick("percent_min")
+    percent_max = pick("percent_max")
+    result: dict[str, Optional[float]] = {
+        "value": percent,
+        "percent": percent,
+        "percent_avg": percent_avg if percent_avg is not None else percent,
+        "percent_min": percent_min,
+        "percent_max": percent_max,
+    }
+    group = (metric_group or "").lower()
+    if group == "cpu":
+        result["cpu_percent"] = pick("cpu_percent") or percent
+    elif group == "memory":
+        result["memory_percent"] = pick("memory_percent") or percent
+    elif group == "disk":
+        result["disk_percent"] = pick("disk_percent", "used_percent") or percent
+        # Disk samples may be a filesystem list under value.filesystems
+        if result["percent"] is None and isinstance(nested.get("filesystems"), list):
+            percents = [
+                _as_float(fs.get("percent"))
+                for fs in nested["filesystems"]
+                if isinstance(fs, dict)
+            ]
+            percents = [p for p in percents if p is not None]
+            if percents:
+                result["percent"] = max(percents)
+                result["value"] = result["percent"]
+                result["disk_percent"] = result["percent"]
+                result["percent_avg"] = sum(percents) / len(percents)
+    elif group in {"network"}:
+        result["rx_mbps"] = pick("rx_mbps", "throughput_mbps")
+        result["bytes_recv_per_sec"] = pick("bytes_recv_per_sec")
+        if result["value"] is None:
+            result["value"] = result["rx_mbps"] or result["bytes_recv_per_sec"]
+    elif group in {"temperature", "temperatures", "pi"}:
+        temp = pick("temperature_c", "celsius", "current_c")
+        result["temperature_c"] = temp
+        if result["value"] is None:
+            result["value"] = temp
+    return result
+
+
+def history_item_dict(
+    *,
+    metric_group: str,
+    payload: Any,
+    collected_at: Optional[str] = None,
+    period_start: Optional[str] = None,
+    period_end: Optional[str] = None,
+    item_id: Any = None,
+) -> dict[str, Any]:
+    """Build a history row with both nested payload and top-level chart fields."""
+
+    chartable = extract_chartable_metric(metric_group, payload)
+    base_payload = payload if isinstance(payload, dict) else {"raw": payload}
+    # Ensure payload itself also exposes flat percent keys for older clients.
+    enriched_payload = {
+        **base_payload,
+        **{k: v for k, v in chartable.items() if v is not None},
+    }
+    timestamp = collected_at or period_start or period_end
+    item: dict[str, Any] = {
+        "metric_group": metric_group,
+        "collected_at": collected_at,
+        "period_start": period_start,
+        "period_end": period_end,
+        "timestamp": timestamp,
+        "payload": enriched_payload,
+        **chartable,
+    }
+    if item_id is not None:
+        item["id"] = item_id
+    return item

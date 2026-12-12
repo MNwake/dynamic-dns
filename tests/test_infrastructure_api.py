@@ -115,7 +115,33 @@ class ApiEndpointTests(unittest.TestCase):
         overview = self.client.get("/api/v1/overview").json()
         self.assertEqual(overview["dns"]["last_public_ip"], "1.2.3.4")
         self.assertEqual(overview["counts"]["endpoints"], 1)
+        # HealthState is stored as HEALTHY (uppercase); counts must not be case-sensitive.
+        self.assertEqual(overview["counts"]["endpoints_healthy"], 1)
+        self.assertEqual(overview["counts"]["endpoints_unhealthy"], 0)
         self.assertEqual(overview["heartbeat"]["status"], "running")
+
+    def test_overview_counts_mixed_states_case_insensitive(self):
+        from services.health_monitor import EndpointHealth, HealthState
+
+        for endpoint_id, state in (
+            ("site-b", HealthState.DOWN),
+            ("site-c", HealthState.DEGRADED),
+            ("site-d", HealthState.UNKNOWN),
+        ):
+            ep = SimpleEndpoint()
+            ep.id = endpoint_id
+            ep.name = endpoint_id
+            self.store.upsert_endpoint(ep)
+            self.store.save_endpoint_health(
+                EndpointHealth(endpoint_id=endpoint_id, state=state)
+            )
+        overview = self.client.get("/api/v1/overview").json()
+        counts = overview["counts"]
+        self.assertEqual(counts["endpoints"], 4)
+        self.assertEqual(counts["endpoints_healthy"], 1)
+        self.assertEqual(counts["endpoints_unhealthy"], 1)
+        self.assertEqual(counts["endpoints_degraded"], 1)
+        self.assertEqual(counts["endpoints_unknown"], 1)
 
     def test_server_pi_and_software(self):
         pi = self.client.get("/api/v1/server/pi").json()
@@ -125,10 +151,38 @@ class ApiEndpointTests(unittest.TestCase):
 
     def test_server_history(self):
         now = _utc_now()
-        self.store.record_server_metric_sample("cpu", {"value": {"percent": 9}}, now)
+        # Nested collector shape that previously left charts empty when UI
+        # only read payload.percent (not payload.value.percent).
+        self.store.record_server_metric_sample(
+            "cpu", {"value": {"percent": 9.5}}, now
+        )
         r = self.client.get("/api/v1/server/history", params={"metric_group": "cpu"})
         self.assertEqual(r.status_code, 200)
-        self.assertGreaterEqual(r.json()["count"], 1)
+        body = r.json()
+        self.assertGreaterEqual(body["count"], 1)
+        self.assertGreaterEqual(body["chartable_count"], 1)
+        item = body["items"][0]
+        self.assertEqual(item["percent"], 9.5)
+        self.assertEqual(item["cpu_percent"], 9.5)
+        self.assertEqual(item["payload"]["percent"], 9.5)
+        self.assertIsNotNone(item["timestamp"])
+
+    def test_server_history_aggregates_chartable(self):
+        now = _utc_now()
+        self.store.save_server_metric_aggregate(
+            "cpu",
+            now - timedelta(minutes=1),
+            now,
+            {"percent_avg": 42.0, "sample_count": 3},
+        )
+        r = self.client.get(
+            "/api/v1/server/history",
+            params={"metric_group": "cpu", "aggregates": "true"},
+        )
+        self.assertEqual(r.status_code, 200)
+        item = r.json()["items"][0]
+        self.assertEqual(item["percent_avg"], 42.0)
+        self.assertEqual(item["percent"], 42.0)
 
     def test_services_views(self):
         r = self.client.get("/api/v1/services", params={"view": "all"})
