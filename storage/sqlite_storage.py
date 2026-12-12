@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _utc_now() -> datetime:
@@ -40,20 +40,33 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
 class SQLiteStorage:
     """Thread-safe SQLite store with WAL. DB errors are logged by callers."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self.db_path),
-            check_same_thread=False,
-            isolation_level=None,
-        )
+        if read_only:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Database not found: {self.db_path}")
+            uri = f"file:{self.db_path.as_posix()}?mode=ro"
+            self._conn = sqlite3.connect(
+                uri,
+                uri=True,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                str(self.db_path),
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 5000")
-        self.initialize()
+        if not read_only:
+            self.initialize()
 
     def close(self) -> None:
         with self._lock:
@@ -342,6 +355,76 @@ class SQLiteStorage:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS server_metric_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    metric_group TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    collected_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_server_metric_samples_group_time
+                ON server_metric_samples(metric_group, collected_at)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS server_metric_aggregates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    metric_group TEXT NOT NULL,
+                    period_start TEXT NOT NULL,
+                    period_end TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE(metric_group, period_start, period_end)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS server_snapshots (
+                    snapshot_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    collected_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS docker_container_snapshots (
+                    container_id TEXT PRIMARY KEY,
+                    name TEXT,
+                    state TEXT,
+                    health TEXT,
+                    cpu_percent REAL,
+                    memory_usage_mb REAL,
+                    memory_limit_mb REAL,
+                    uptime_seconds REAL,
+                    restart_count INTEGER,
+                    payload_json TEXT NOT NULL,
+                    collected_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS infrastructure_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_infrastructure_events_time
+                ON infrastructure_events(id, created_at)
+                """
+            )
             self._ensure_column(
                 cur, "systemd_service_state", "load_state", "TEXT"
             )
@@ -489,6 +572,163 @@ class SQLiteStorage:
         with self._cursor() as cur:
             cur.execute("SELECT * FROM endpoint_health")
             return list(cur.fetchall())
+
+    def list_endpoints(self) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM endpoints ORDER BY name")
+            return list(cur.fetchall())
+
+    def get_endpoint(self, endpoint_id: str) -> Optional[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM endpoints WHERE id = ?", (endpoint_id,))
+            return cur.fetchone()
+
+    def get_endpoint_health(self, endpoint_id: str) -> Optional[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM endpoint_health WHERE endpoint_id = ?",
+                (endpoint_id,),
+            )
+            return cur.fetchone()
+
+    def list_endpoint_health(self) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM endpoint_health ORDER BY endpoint_id")
+            return list(cur.fetchall())
+
+    def list_incidents(
+        self,
+        *,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if endpoint_id:
+            clauses.append("endpoint_id = ?")
+            params.append(endpoint_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT * FROM incidents
+                {where}
+                ORDER BY started_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            )
+            return list(cur.fetchall())
+
+    def get_incident(self, incident_id: int) -> Optional[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,))
+            return cur.fetchone()
+
+    def list_notification_history(
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        notification_type: Optional[str] = None,
+    ) -> list[sqlite3.Row]:
+        if notification_type:
+            with self._cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, dedupe_key, notification_type, subject,
+                           recipients_json, status, attempts, last_error,
+                           created_at, sent_at
+                    FROM notification_history
+                    WHERE notification_type = ?
+                    ORDER BY created_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (notification_type, limit, offset),
+                )
+                return list(cur.fetchall())
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, dedupe_key, notification_type, subject,
+                       recipients_json, status, attempts, last_error,
+                       created_at, sent_at
+                FROM notification_history
+                ORDER BY created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            )
+            return list(cur.fetchall())
+
+    def list_notification_outbox(
+        self, *, limit: int = 50, status: Optional[str] = None
+    ) -> list[sqlite3.Row]:
+        if status:
+            with self._cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, dedupe_key, notification_type, subject,
+                           recipients_json, status, attempts, max_attempts,
+                           next_attempt_at, last_error, created_at, sent_at
+                    FROM notification_outbox
+                    WHERE status = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (status, limit),
+                )
+                return list(cur.fetchall())
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, dedupe_key, notification_type, subject,
+                       recipients_json, status, attempts, max_attempts,
+                       next_attempt_at, last_error, created_at, sent_at
+                FROM notification_outbox
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            return list(cur.fetchall())
+
+    def list_daily_reports(
+        self, *, limit: int = 30, offset: int = 0
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM daily_reports
+                ORDER BY period_start DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            )
+            return list(cur.fetchall())
+
+    def get_daily_report(self, report_id: str) -> Optional[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM daily_reports WHERE report_id = ?",
+                (report_id,),
+            )
+            return cur.fetchone()
+
+    def list_server_snapshots(self) -> dict[str, Any]:
+        with self._cursor() as cur:
+            cur.execute("SELECT snapshot_key, payload_json, collected_at FROM server_snapshots")
+            result: dict[str, Any] = {}
+            for row in cur.fetchall():
+                payload = json.loads(row["payload_json"])
+                payload["_collected_at"] = row["collected_at"]
+                result[row["snapshot_key"]] = payload
+            return result
 
     def record_health_check(
         self,
@@ -1259,6 +1499,238 @@ class SQLiteStorage:
             row = cur.fetchone()
             return None if row is None else str(row["value"])
 
+    # ----- server / docker / events -----
+
+    def save_server_snapshot(self, snapshot_key: str, payload: dict[str, Any]) -> None:
+        now = _utc_now()
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO server_snapshots(snapshot_key, payload_json, collected_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(snapshot_key) DO UPDATE SET
+                    payload_json=excluded.payload_json,
+                    collected_at=excluded.collected_at
+                """,
+                (snapshot_key, json.dumps(payload), _iso(now)),
+            )
+
+    def get_server_snapshot(self, snapshot_key: str) -> Optional[dict[str, Any]]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT payload_json, collected_at FROM server_snapshots WHERE snapshot_key = ?",
+                (snapshot_key,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            payload = json.loads(row["payload_json"])
+            payload["_collected_at"] = row["collected_at"]
+            return payload
+
+    def record_server_metric_sample(
+        self, metric_group: str, payload: dict[str, Any], collected_at: Optional[datetime] = None
+    ) -> int:
+        collected_at = collected_at or _utc_now()
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO server_metric_samples(metric_group, payload_json, collected_at)
+                VALUES (?, ?, ?)
+                """,
+                (metric_group, json.dumps(payload), _iso(collected_at)),
+            )
+            return int(cur.lastrowid)
+
+    def get_server_metric_samples(
+        self,
+        metric_group: str,
+        start: datetime,
+        end: datetime,
+        limit: int = 1000,
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM server_metric_samples
+                WHERE metric_group = ?
+                  AND collected_at >= ? AND collected_at < ?
+                ORDER BY collected_at DESC
+                LIMIT ?
+                """,
+                (metric_group, _iso(start), _iso(end), limit),
+            )
+            return list(cur.fetchall())
+
+    def save_server_metric_aggregate(
+        self,
+        metric_group: str,
+        period_start: datetime,
+        period_end: datetime,
+        payload: dict[str, Any],
+    ) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO server_metric_aggregates(
+                    metric_group, period_start, period_end, payload_json
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(metric_group, period_start, period_end) DO UPDATE SET
+                    payload_json=excluded.payload_json
+                """,
+                (
+                    metric_group,
+                    _iso(period_start),
+                    _iso(period_end),
+                    json.dumps(payload),
+                ),
+            )
+
+    def get_server_metric_aggregates(
+        self,
+        metric_group: str,
+        start: datetime,
+        end: datetime,
+        limit: int = 500,
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM server_metric_aggregates
+                WHERE metric_group = ?
+                  AND period_start >= ? AND period_start < ?
+                ORDER BY period_start DESC
+                LIMIT ?
+                """,
+                (metric_group, _iso(start), _iso(end), limit),
+            )
+            return list(cur.fetchall())
+
+    def replace_docker_snapshots(
+        self, containers: list[dict[str, Any]], collected_at: Optional[datetime] = None
+    ) -> None:
+        collected_at = collected_at or _utc_now()
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM docker_container_snapshots")
+            for item in containers:
+                cur.execute(
+                    """
+                    INSERT INTO docker_container_snapshots(
+                        container_id, name, state, health, cpu_percent,
+                        memory_usage_mb, memory_limit_mb, uptime_seconds,
+                        restart_count, payload_json, collected_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.get("id") or item.get("container_id"),
+                        item.get("name"),
+                        item.get("state"),
+                        item.get("health"),
+                        item.get("cpu_percent"),
+                        item.get("memory_usage_mb"),
+                        item.get("memory_limit_mb"),
+                        item.get("uptime_seconds"),
+                        item.get("restart_count"),
+                        json.dumps(item),
+                        _iso(collected_at),
+                    ),
+                )
+
+    def list_docker_snapshots(self) -> list[dict[str, Any]]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT payload_json, collected_at FROM docker_container_snapshots ORDER BY name"
+            )
+            rows = []
+            for row in cur.fetchall():
+                payload = json.loads(row["payload_json"])
+                payload["_collected_at"] = row["collected_at"]
+                rows.append(payload)
+            return rows
+
+    def record_infrastructure_event(
+        self, event_type: str, payload: dict[str, Any]
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO infrastructure_events(event_type, payload_json, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (event_type, json.dumps(payload), _iso(_utc_now())),
+            )
+            return int(cur.lastrowid)
+
+    def get_infrastructure_events(
+        self,
+        *,
+        after_id: int = 0,
+        event_types: Optional[list[str]] = None,
+        limit: int = 100,
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            if event_types:
+                placeholders = ",".join("?" for _ in event_types)
+                cur.execute(
+                    f"""
+                    SELECT * FROM infrastructure_events
+                    WHERE id > ? AND event_type IN ({placeholders})
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (after_id, *event_types, limit),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM infrastructure_events
+                    WHERE id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (after_id, limit),
+                )
+            return list(cur.fetchall())
+
+    def cleanup_old_server_metric_samples(
+        self, retention_days: int, now: Optional[datetime] = None
+    ) -> int:
+        if retention_days <= 0:
+            return 0
+        cutoff = (now or _utc_now()) - timedelta(days=retention_days)
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM server_metric_samples WHERE collected_at < ?",
+                (_iso(cutoff),),
+            )
+            return cur.rowcount
+
+    def cleanup_old_server_metric_aggregates(
+        self, retention_days: int, now: Optional[datetime] = None
+    ) -> int:
+        if retention_days <= 0:
+            return 0
+        cutoff = (now or _utc_now()) - timedelta(days=retention_days)
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM server_metric_aggregates WHERE period_end < ?",
+                (_iso(cutoff),),
+            )
+            return cur.rowcount
+
+    def cleanup_old_infrastructure_events(
+        self, retention_days: int, now: Optional[datetime] = None
+    ) -> int:
+        if retention_days <= 0:
+            return 0
+        cutoff = (now or _utc_now()) - timedelta(days=retention_days)
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM infrastructure_events WHERE created_at < ?",
+                (_iso(cutoff),),
+            )
+            return cur.rowcount
+
     # ----- retention -----
 
     def cleanup_old_health_checks(
@@ -1286,6 +1758,21 @@ class SQLiteStorage:
                 (_iso(cutoff),),
             )
             return cur.rowcount
+
+    def cleanup_server_and_events(
+        self,
+        sample_days: int,
+        event_days: Optional[int] = None,
+        aggregate_days: Optional[int] = None,
+        now: Optional[datetime] = None,
+    ) -> tuple[int, int, int]:
+        events = event_days if event_days is not None else sample_days
+        aggregates = aggregate_days if aggregate_days is not None else 90
+        return (
+            self.cleanup_old_server_metric_samples(sample_days, now=now),
+            self.cleanup_old_infrastructure_events(events, now=now),
+            self.cleanup_old_server_metric_aggregates(aggregates, now=now),
+        )
 
     def cleanup_old_incidents(
         self, retention_days: Optional[int], now: Optional[datetime] = None

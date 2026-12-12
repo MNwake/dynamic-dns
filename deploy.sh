@@ -9,6 +9,7 @@ set -euo pipefail
 REMOTE_HOST="${REMOTE_HOST:-raspi}"
 REMOTE_DIR="${REMOTE_DIR:-/home/theokoester/dev/utils/dynamic-dns}"
 SERVICE_NAME="dynamic-dns"
+API_SERVICE_NAME="infrastructure-api"
 BRANCH="${BRANCH:-main}"
 
 cd "$(dirname "$0")"
@@ -121,13 +122,14 @@ else
     log "No remote DB yet; schema will be created on install"
 fi
 
-# 10-18) Install, validate, migrate, restart, verify
-step_log "Install application, migrate schema, restart service"
+# 10-19) Install, validate, migrate, restart, verify (DNS + API independently)
+step_log "Install application, migrate schema, restart services"
 ssh "$REMOTE_HOST" bash -s -- \
-    "$REMOTE_DIR" "$SERVICE_NAME" <<'REMOTE'
+    "$REMOTE_DIR" "$SERVICE_NAME" "$API_SERVICE_NAME" <<'REMOTE'
 set -euo pipefail
 REMOTE_DIR="$1"
 SERVICE_NAME="$2"
+API_SERVICE_NAME="$3"
 SERVICE_USER=$(id -un)
 SERVICE_GROUP=$(id -gn)
 cd "$REMOTE_DIR"
@@ -138,16 +140,16 @@ chmod 600 .env 2>/dev/null || true
 chmod 600 config/endpoints.json 2>/dev/null || true
 chmod 600 config/monitoring.json 2>/dev/null || true
 
-echo "Step remote: Python venv"
+echo "Step remote: Python venv + deps (psutil, fastapi, uvicorn, ...)"
 if [[ ! -d ".venv" ]]; then
     python3 -m venv .venv
 fi
 .venv/bin/python -m pip install -r requirements.txt
 
 echo "Step remote: compileall validation"
-.venv/bin/python -m compileall -q main.py services/ storage/
+.venv/bin/python -m compileall -q main.py infrastructure_api.py services/ storage/ api/
 
-echo "Step remote: SQLite schema migrate/init"
+echo "Step remote: SQLite schema migrate/init (preserves existing DB)"
 .venv/bin/python - <<'PYTHON'
 from pathlib import Path
 import os
@@ -179,36 +181,70 @@ if missing:
     raise SystemExit("Missing configuration: " + ", ".join(missing))
 print("Environment configuration valid")
 print(
-    "SMTP migration tip: append SMTP_HOST/PORT/USERNAME/PASSWORD, "
-    "EMAIL_FROM, EMAIL_FROM_NAME, EMAIL_TO to existing .env without "
-    "removing Cloudflare keys; chmod 600 .env; restart dynamic-dns."
+    "Optional: SERVER_MONITOR_ENABLED, DOCKER_MONITOR_ENABLED, "
+    "INFRASTRUCTURE_API_HOST/PORT (default 127.0.0.1:8095). "
+    "Website FastAPI stays on 127.0.0.1:8003 (websites.service) — separate. "
+    "Do not proxy this API from public koesterventures.com; status host only."
 )
 PYTHON
 
-echo "Step remote: install systemd unit"
-sed \
-    -e "s|__SERVICE_USER__|$SERVICE_USER|g" \
-    -e "s|__SERVICE_GROUP__|$SERVICE_GROUP|g" \
-    -e "s|__INSTALL_DIR__|$REMOTE_DIR|g" \
-    "systemd/$SERVICE_NAME.service" \
-    | sudo tee "/etc/systemd/system/$SERVICE_NAME.service" > /dev/null
+install_unit() {
+    local name="$1"
+    sed \
+        -e "s|__SERVICE_USER__|$SERVICE_USER|g" \
+        -e "s|__SERVICE_GROUP__|$SERVICE_GROUP|g" \
+        -e "s|__INSTALL_DIR__|$REMOTE_DIR|g" \
+        "systemd/$name.service" \
+        | sudo tee "/etc/systemd/system/$name.service" > /dev/null
+}
+
+echo "Step remote: install systemd units"
+install_unit "$SERVICE_NAME"
+install_unit "$API_SERVICE_NAME"
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME.service"
+sudo systemctl enable "$API_SERVICE_NAME.service"
 
-echo "Step remote: restart service"
+echo "Step remote: restart dynamic-dns (monitoring collector)"
 sudo systemctl restart "$SERVICE_NAME.service"
 sleep 3
-
 if ! sudo systemctl is-active --quiet "$SERVICE_NAME.service"; then
-    echo "ERROR: Service failed to start"
+    echo "ERROR: $SERVICE_NAME failed to start"
     sudo journalctl -u "$SERVICE_NAME.service" -n 30 --no-pager
     exit 1
 fi
 
-echo "Step remote: status + recent logs"
-sudo systemctl status "$SERVICE_NAME.service" --no-pager
-sudo journalctl -u "$SERVICE_NAME.service" -n 20 --no-pager
+echo "Step remote: restart infrastructure-api (read-only API on 127.0.0.1:8095)"
+sudo systemctl restart "$API_SERVICE_NAME.service"
+sleep 2
+if ! sudo systemctl is-active --quiet "$API_SERVICE_NAME.service"; then
+    echo "ERROR: $API_SERVICE_NAME failed to start"
+    sudo journalctl -u "$API_SERVICE_NAME.service" -n 30 --no-pager
+    exit 1
+fi
+
+echo "Step remote: verify monitoring service independently"
+sudo systemctl status "$SERVICE_NAME.service" --no-pager || true
+sudo journalctl -u "$SERVICE_NAME.service" -n 15 --no-pager || true
+
+echo "Step remote: verify Infrastructure API independently"
+sudo systemctl status "$API_SERVICE_NAME.service" --no-pager || true
+API_HOST="${INFRASTRUCTURE_API_HOST:-127.0.0.1}"
+API_PORT="${INFRASTRUCTURE_API_PORT:-8095}"
+if command -v curl >/dev/null 2>&1; then
+    if curl -fsS --max-time 5 "http://${API_HOST}:${API_PORT}/api/v1/health" >/dev/null; then
+        echo "Infrastructure API health OK on ${API_HOST}:${API_PORT}"
+    else
+        echo "WARNING: Infrastructure API health check failed (service may still be starting)"
+    fi
+fi
+
+echo "NOTE: Nginx status vhost template is deploy/nginx-status-api.example.conf"
+echo "      (proxy /api/ and SSE to 8095, buffering off). Do not apply from deploy."
+echo "      Public koesterventures.com must not expose this API."
+echo "      Website stack remains websites.service on 127.0.0.1:8003."
 REMOTE
 
-log "Deployment successful (did not overwrite private configs or DB)"
-log "Manual SMTP enable: edit remote .env, ensure monitoring.json, systemctl restart ${SERVICE_NAME}"
+log "Deployment successful (did not overwrite private configs or DB; no live Nginx/DNS changes)"
+log "Services: ${SERVICE_NAME} (collector) + ${API_SERVICE_NAME} (127.0.0.1:8095)"
+log "Nginx template only: deploy/nginx-status-api.example.conf"

@@ -1,2 +1,5 @@
 python-dotenv
 certifi
+psutil
+fastapi
+uvicorn[standard]

@@ -9,11 +9,16 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from services import DynamicDNSService
+from services.backup_monitor import BackupMonitorService
 from services.certificate_monitor import CertificateMonitorService
+from services.docker_monitor import DockerMonitorService
 from services.health_monitor import HealthMonitorService, HealthTransitionEvent
 from services.monitoring_config import MonitoringConfigLoader, MonitoringSettings
 from services.notifications import NotificationService, load_smtp_config_from_env
 from services.report_service import ReportService, calendar_day_window
+from services.resource_alerts import ResourceAlertService, ResourceThresholds
+from services.server_monitor import ServerMonitorService
+from services.software_monitor import SoftwareMonitorService
 from services.systemd_monitor import SystemdMonitorService
 from storage import SQLiteStorage
 
@@ -54,8 +59,14 @@ class Application:
         self.notification_service = None
         self.report_service = None
         self.systemd_monitor = None
+        self.server_monitor = None
+        self.docker_monitor = None
+        self.software_monitor = None
+        self.backup_monitor = None
+        self.resource_alerts = None
         self.monitoring_loader = None
         self.settings = MonitoringSettings()
+        self._started_at_mono = time.monotonic()
 
         self._health_executor = None
         self._aux_executor = None
@@ -70,8 +81,19 @@ class Application:
         self._next_notification_flush = 0.0
         self._next_report_check = 0.0
         self._next_cleanup = 0.0
+        self._next_server_collect = 0.0
+        self._next_server_persist = 0.0
+        self._next_server_disk = 0.0
+        self._next_server_aggregate = 0.0
+        self._next_docker = 0.0
+        self._next_software = 0.0
+        self._next_backup = 0.0
+        self._next_heartbeat = 0.0
         self._ssl_in_flight = False
         self._systemd_in_flight = False
+        self._server_collect_in_flight = False
+        self._server_disk_in_flight = False
+        self._docker_in_flight = False
 
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
@@ -83,6 +105,11 @@ class Application:
         self._init_health_monitor()
         self._init_certificate_monitor()
         self._init_systemd_monitor()
+        self._init_server_monitor()
+        self._init_docker_monitor()
+        self._init_software_monitor()
+        self._init_backup_monitor()
+        self._init_resource_alerts()
         self._init_report_service()
 
     def _safe_storage(self, action: str, fn):
@@ -160,6 +187,14 @@ class Application:
                     datetime.now(timezone.utc).isoformat(),
                 )
                 self.storage.set_meta("previous_public_ip", old_ip)
+                self.storage.record_infrastructure_event(
+                    "dns",
+                    {
+                        "old_ip": old_ip,
+                        "new_ip": new_ip,
+                        "changed_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
             except Exception as error:  # noqa: BLE001
                 logger.error("Failed persisting IP change meta: %s", error)
         if self.notification_service is not None:
@@ -169,6 +204,7 @@ class Application:
         logger.debug("Health transition event: %s", event.to_dict())
         if self.notification_service is not None:
             self.notification_service.handle_health_event(event)
+        self._record_infra_event("health", event.to_dict())
 
     def _init_health_monitor(self) -> None:
         if not _env_bool("HEALTH_MONITOR_ENABLED", True):
@@ -239,6 +275,13 @@ class Application:
     def _on_certificate_event(self, event) -> None:
         if self.notification_service is not None:
             self.notification_service.handle_certificate_event(event)
+        if hasattr(event, "to_dict"):
+            payload = event.to_dict()
+        else:
+            from dataclasses import asdict, is_dataclass
+
+            payload = asdict(event) if is_dataclass(event) else {"event": str(event)}
+        self._record_infra_event("certificate", payload)
 
     def _init_systemd_monitor(self) -> None:
         if not _env_bool("SYSTEMD_MONITOR_ENABLED", True):
@@ -248,6 +291,7 @@ class Application:
             storage=self.storage,
             event_callback=self._on_systemd_event,
             default_failure_threshold=self.settings.systemd_failure_threshold,
+            discover_running=True,
         )
         if self.health_monitor is not None:
             self.systemd_monitor.set_units(self.health_monitor.systemd_services)
@@ -255,6 +299,91 @@ class Application:
     def _on_systemd_event(self, event) -> None:
         if self.notification_service is not None:
             self.notification_service.handle_systemd_event(event)
+        if hasattr(event, "to_dict"):
+            payload = event.to_dict()
+        else:
+            from dataclasses import asdict, is_dataclass
+
+            payload = asdict(event) if is_dataclass(event) else {"event": str(event)}
+        self._record_infra_event("service", payload)
+
+    def _init_server_monitor(self) -> None:
+        if not _env_bool("SERVER_MONITOR_ENABLED", True):
+            logger.info("Server monitoring disabled")
+            return
+
+        def public_ip():
+            if self.storage is None:
+                return None
+            return self.storage.get_meta("last_public_ip")
+
+        self.server_monitor = ServerMonitorService(
+            enabled=True,
+            include_smart=_env_bool("SERVER_SMART_ENABLED", False),
+            public_ip_provider=public_ip,
+        )
+        logger.info(
+            "Server monitoring enabled (collect=%ss persist=%ss disk=%ss)",
+            self.settings.server_collect_interval,
+            self.settings.server_persist_interval,
+            self.settings.server_disk_interval,
+        )
+
+    def _init_docker_monitor(self) -> None:
+        if not _env_bool("DOCKER_MONITOR_ENABLED", False):
+            logger.info("Docker monitoring disabled")
+            return
+        self.docker_monitor = DockerMonitorService(enabled=True)
+        if self.docker_monitor.available:
+            logger.info("Docker monitoring enabled (read-only CLI)")
+        else:
+            logger.info(
+                "Docker monitoring unavailable: %s",
+                self.docker_monitor.disabled_reason,
+            )
+
+    def _init_software_monitor(self) -> None:
+        if not _env_bool("SOFTWARE_MONITOR_ENABLED", True):
+            logger.info("Software monitoring disabled")
+            return
+        self.software_monitor = SoftwareMonitorService(enabled=True)
+
+    def _init_backup_monitor(self) -> None:
+        if not _env_bool("BACKUP_MONITOR_ENABLED", True):
+            logger.info("Backup/DB monitoring disabled")
+            return
+        db_path = _resolve_path(os.getenv("DATABASE_PATH", "data/monitoring.db"))
+        raw_paths = os.getenv("BACKUP_MONITOR_PATHS", "").strip()
+        backup_paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+        self.backup_monitor = BackupMonitorService(
+            enabled=True,
+            database_path=db_path,
+            backup_paths=backup_paths,
+        )
+
+    def _init_resource_alerts(self) -> None:
+        prefs = self.settings.resource_alerts
+        self.resource_alerts = ResourceAlertService(
+            notification_service=self.notification_service,
+            storage=self.storage,
+            thresholds=ResourceThresholds(
+                enabled=prefs.enabled and self.settings.notifications.resource_alerts,
+                cpu_percent=prefs.cpu_percent,
+                memory_percent=prefs.memory_percent,
+                disk_percent=prefs.disk_percent,
+                temperature_c=prefs.temperature_c,
+                clear_delta=prefs.clear_delta,
+                breach_samples=prefs.breach_samples,
+            ),
+        )
+
+    def _record_infra_event(self, event_type: str, payload: dict) -> None:
+        if self.storage is None:
+            return
+        try:
+            self.storage.record_infrastructure_event(event_type, payload)
+        except Exception as error:  # noqa: BLE001
+            logger.debug("Failed recording infrastructure event: %s", error)
 
     def run_dynamic_dns(self):
         try:
@@ -341,6 +470,22 @@ class Application:
                     if self.systemd_monitor is not None:
                         self.systemd_monitor.default_failure_threshold = (
                             self.settings.systemd_failure_threshold
+                        )
+                    if self.resource_alerts is not None:
+                        prefs = self.settings.resource_alerts
+                        self.resource_alerts.update_thresholds(
+                            ResourceThresholds(
+                                enabled=(
+                                    prefs.enabled
+                                    and self.settings.notifications.resource_alerts
+                                ),
+                                cpu_percent=prefs.cpu_percent,
+                                memory_percent=prefs.memory_percent,
+                                disk_percent=prefs.disk_percent,
+                                temperature_c=prefs.temperature_c,
+                                clear_delta=prefs.clear_delta,
+                                breach_samples=prefs.breach_samples,
+                            )
                         )
             except Exception as error:
                 logger.error("Monitoring settings reload failed: %s", error)
@@ -434,6 +579,273 @@ class Application:
         else:
             worker()
 
+    def _schedule_server_collect(self, now: float) -> None:
+        """Collect every ~5s into memory + latest snapshots; do not flood SQLite history."""
+
+        if self.server_monitor is None or self.storage is None:
+            return
+        if self._server_collect_in_flight or now < self._next_server_collect:
+            return
+        self._next_server_collect = now + self.settings.server_collect_interval
+
+        def worker():
+            try:
+                fast = self.server_monitor.collect_fast()
+                system = self.server_monitor.collect_system()
+                tops = self.server_monitor.collect_top_processes()
+                net = self.server_monitor.collect_network_detail()
+                self.storage.save_server_snapshot("fast", fast)
+                self.storage.save_server_snapshot("system", system)
+                self.storage.save_server_snapshot("top_processes", tops)
+                self.storage.save_server_snapshot("network", net)
+                overview = {
+                    "available": fast.get("available"),
+                    "collected_at": fast.get("collected_at"),
+                    "system": system,
+                    "cpu": fast.get("cpu"),
+                    "memory": fast.get("memory"),
+                    "swap": fast.get("swap"),
+                    "load": fast.get("load"),
+                    "network": net,
+                    "temperatures": fast.get("temperatures"),
+                    "pi": fast.get("pi"),
+                    "pi_throttling": fast.get("pi_throttling"),
+                    "disk": self.storage.get_server_snapshot("disk"),
+                    "top_processes": tops.get("processes", []),
+                }
+                self.storage.save_server_snapshot("overview", overview)
+                if self.resource_alerts is not None:
+                    self.resource_alerts.evaluate(overview)
+            except Exception as error:  # noqa: BLE001
+                logger.error("Server collect failed: %s", error)
+            finally:
+                self._server_collect_in_flight = False
+
+        self._server_collect_in_flight = True
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_server_persist(self, now: float) -> None:
+        """Flush ~60s of in-memory samples into SQLite history + emit metrics event."""
+
+        if self.server_monitor is None or self.storage is None:
+            return
+        if now < self._next_server_persist:
+            return
+        self._next_server_persist = now + self.settings.server_persist_interval
+
+        def worker():
+            try:
+                samples = self.server_monitor.drain_pending_samples()
+                if not samples:
+                    return
+                # Persist last sample per group for the window (bounded write)
+                last = samples[-1]
+                for group in ("cpu", "memory", "swap", "network", "load", "temperatures", "pi"):
+                    if last.get(group) is not None:
+                        self.storage.record_server_metric_sample(
+                            group,
+                            {
+                                "value": last[group],
+                                "collected_at": last.get("collected_at"),
+                                "window_samples": len(samples),
+                            },
+                        )
+                self._record_infra_event(
+                    "metrics",
+                    {
+                        "kind": "persist",
+                        "window_samples": len(samples),
+                        "cpu_percent": (last.get("cpu") or {}).get("percent"),
+                        "memory_percent": (last.get("memory") or {}).get("percent"),
+                        "collected_at": last.get("collected_at"),
+                    },
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Server persist failed: %s", error)
+
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_server_disk(self, now: float) -> None:
+        if self.server_monitor is None or self.storage is None:
+            return
+        if self._server_disk_in_flight or now < self._next_server_disk:
+            return
+        self._next_server_disk = now + self.settings.server_disk_interval
+
+        def worker():
+            try:
+                disk = self.server_monitor.collect_disk()
+                self.storage.save_server_snapshot("disk", disk)
+                self.storage.record_server_metric_sample(
+                    "disk",
+                    {"value": disk, "collected_at": disk.get("collected_at")},
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Server disk metrics failed: %s", error)
+            finally:
+                self._server_disk_in_flight = False
+
+        self._server_disk_in_flight = True
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_server_aggregates(self, now: float) -> None:
+        if self.server_monitor is None or self.storage is None:
+            return
+        if now < self._next_server_aggregate:
+            return
+        interval = self.settings.server_persist_interval
+        self._next_server_aggregate = now + interval
+
+        def worker():
+            try:
+                from datetime import datetime, timedelta, timezone
+                import json as _json
+
+                end = datetime.now(timezone.utc)
+                start = end - timedelta(seconds=interval)
+                for group in ("cpu", "memory", "network", "temperatures", "disk", "pi"):
+                    rows = self.storage.get_server_metric_samples(
+                        group, start, end, limit=500
+                    )
+                    if not rows:
+                        continue
+                    payloads = []
+                    for row in rows:
+                        try:
+                            payloads.append(_json.loads(row["payload_json"]))
+                        except Exception:  # noqa: BLE001
+                            continue
+                    agg = {
+                        "sample_count": len(payloads),
+                        "period_seconds": interval,
+                    }
+                    percents = []
+                    for item in payloads:
+                        value = item.get("value") if isinstance(item, dict) else None
+                        if isinstance(value, dict) and value.get("percent") is not None:
+                            try:
+                                percents.append(float(value["percent"]))
+                            except (TypeError, ValueError):
+                                pass
+                    if percents:
+                        agg["percent_avg"] = sum(percents) / len(percents)
+                        agg["percent_min"] = min(percents)
+                        agg["percent_max"] = max(percents)
+                    self.storage.save_server_metric_aggregate(group, start, end, agg)
+            except Exception as error:  # noqa: BLE001
+                logger.error("Server aggregate metrics failed: %s", error)
+
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_docker(self, now: float) -> None:
+        if self.docker_monitor is None or self.storage is None:
+            return
+        if self._docker_in_flight or now < self._next_docker:
+            return
+        self._next_docker = now + self.settings.docker_interval
+
+        def worker():
+            try:
+                snapshot = self.docker_monitor.collect()
+                self.storage.save_server_snapshot("docker", snapshot)
+                if snapshot.get("available"):
+                    self.storage.replace_docker_snapshots(
+                        snapshot.get("containers") or []
+                    )
+                    self._record_infra_event(
+                        "container",
+                        {
+                            "count": len(snapshot.get("containers") or []),
+                            "collected_at": snapshot.get("collected_at"),
+                        },
+                    )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Docker monitor failed: %s", error)
+            finally:
+                self._docker_in_flight = False
+
+        self._docker_in_flight = True
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_software(self, now: float) -> None:
+        if self.software_monitor is None or self.storage is None:
+            return
+        if now < self._next_software:
+            return
+        self._next_software = now + self.settings.software_interval
+
+        def worker():
+            try:
+                versions = self.software_monitor.collect_versions()
+                updates = self.software_monitor.check_updates_available()
+                self.storage.save_server_snapshot("software", versions)
+                self.storage.save_server_snapshot("software_updates", updates)
+            except Exception as error:  # noqa: BLE001
+                logger.error("Software monitor failed: %s", error)
+
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_backup(self, now: float) -> None:
+        if self.backup_monitor is None or self.storage is None:
+            return
+        if now < self._next_backup:
+            return
+        self._next_backup = now + self.settings.backup_interval
+
+        def worker():
+            try:
+                snapshot = self.backup_monitor.collect()
+                self.storage.save_server_snapshot("backup", snapshot)
+            except Exception as error:  # noqa: BLE001
+                logger.error("Backup monitor failed: %s", error)
+
+        if self._aux_executor is not None:
+            self._aux_executor.submit(worker)
+        else:
+            worker()
+
+    def _schedule_heartbeat(self, now: float) -> None:
+        if self.storage is None:
+            return
+        if now < self._next_heartbeat:
+            return
+        self._next_heartbeat = now + self.settings.heartbeat_interval
+        try:
+            from datetime import datetime, timezone
+
+            payload = {
+                "service": "dynamic-dns",
+                "status": "running",
+                "uptime_seconds": max(0.0, time.monotonic() - self._started_at_mono),
+                "pid": os.getpid(),
+                "health_monitor": self.health_monitor is not None,
+                "server_monitor": self.server_monitor is not None,
+                "docker_monitor": self.docker_monitor is not None,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            self.storage.save_server_snapshot("heartbeat", payload)
+            self.storage.set_meta("collector_heartbeat_at", payload["at"])
+        except Exception as error:  # noqa: BLE001
+            logger.debug("Heartbeat failed: %s", error)
+
     def _schedule_cleanup(self, now: float) -> None:
         if self.storage is None:
             return
@@ -449,13 +861,30 @@ class Application:
                 deleted_incidents = self.storage.cleanup_old_incidents(
                     self.settings.retention.incidents_days
                 )
-                if deleted_checks or deleted_systemd or deleted_incidents:
+                deleted_metrics, deleted_events, deleted_aggs = (
+                    self.storage.cleanup_server_and_events(
+                        self.settings.retention.metric_samples_days,
+                        event_days=self.settings.retention.events_days,
+                        aggregate_days=self.settings.retention.metric_aggregates_days,
+                    )
+                )
+                if (
+                    deleted_checks
+                    or deleted_systemd
+                    or deleted_incidents
+                    or deleted_metrics
+                    or deleted_events
+                    or deleted_aggs
+                ):
                     logger.info(
                         "Retention cleanup removed health_checks=%s "
-                        "systemd_checks=%s incidents=%s",
+                        "systemd_checks=%s incidents=%s metrics=%s events=%s aggs=%s",
                         deleted_checks,
                         deleted_systemd,
                         deleted_incidents,
+                        deleted_metrics,
+                        deleted_events,
+                        deleted_aggs,
                     )
             except Exception as error:  # noqa: BLE001
                 logger.error("Retention cleanup failed: %s", error)
@@ -479,6 +908,26 @@ class Application:
         self._next_notification_flush = 0.0
         self._next_report_check = 0.0
         self._next_cleanup = 0.0
+        self._next_server_collect = 0.0
+        self._next_server_persist = 0.0
+        self._next_server_disk = 0.0
+        self._next_server_aggregate = 0.0
+        self._next_docker = 0.0
+        self._next_software = 0.0
+        self._next_backup = 0.0
+        self._next_heartbeat = 0.0
+
+        # Ensure aux executor exists for server metrics even without health monitor
+        if self._aux_executor is None and (
+            self.server_monitor is not None
+            or self.docker_monitor is not None
+            or self.software_monitor is not None
+            or self.backup_monitor is not None
+        ):
+            self._aux_executor = ThreadPoolExecutor(
+                max_workers=3,
+                thread_name_prefix="monitor-aux",
+            )
 
         try:
             while self.running:
@@ -494,6 +943,14 @@ class Application:
                 self._schedule_health_checks(now)
                 self._schedule_ssl(now)
                 self._schedule_systemd(now)
+                self._schedule_server_collect(now)
+                self._schedule_server_persist(now)
+                self._schedule_server_disk(now)
+                self._schedule_server_aggregates(now)
+                self._schedule_docker(now)
+                self._schedule_software(now)
+                self._schedule_backup(now)
+                self._schedule_heartbeat(now)
                 self._schedule_notifications(now)
                 self._schedule_reports(now)
                 self._schedule_cleanup(now)

@@ -1,0 +1,225 @@
+"""Safe serializers — never expose credentials, env, config files, or DB paths."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Optional
+
+
+SENSITIVE_KEYS = {
+    "password",
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "env",
+    "environ",
+    "cmdline",
+    "command_line",
+    "argv",
+    "private_key",
+    "smtp_password",
+    "cloudflare_api_token",
+}
+
+
+def row_to_dict(row: Any) -> dict[str, Any]:
+    if row is None:
+        return {}
+    if isinstance(row, dict):
+        data = dict(row)
+    else:
+        data = {key: row[key] for key in row.keys()}
+    return sanitize(data)
+
+
+def sanitize(value: Any) -> Any:
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).lower() in SENSITIVE_KEYS:
+                continue
+            cleaned[key] = sanitize(item)
+        return cleaned
+    if isinstance(value, list):
+        return [sanitize(item) for item in value]
+    return value
+
+
+def parse_json_field(raw: Optional[str], default: Any = None) -> Any:
+    if raw is None or raw == "":
+        return default
+    try:
+        return sanitize(json.loads(raw))
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
+def endpoint_summary(endpoint_row: Any, health_row: Any = None) -> dict[str, Any]:
+    endpoint = row_to_dict(endpoint_row)
+    config = parse_json_field(endpoint.pop("config_json", None), {})
+    # Drop internal timing knobs that aren't needed by status UI if huge; keep thresholds.
+    safe_config = {
+        "check_interval": config.get("check_interval"),
+        "timeout": config.get("timeout"),
+        "expected_status_codes": config.get("expected_status_codes"),
+        "failure_threshold": config.get("failure_threshold"),
+        "recovery_threshold": config.get("recovery_threshold"),
+        "max_response_time_ms": config.get("max_response_time_ms"),
+        "monitor_ssl": config.get("monitor_ssl"),
+        "notifications_enabled": config.get("notifications_enabled"),
+    }
+    result = {
+        "id": endpoint.get("id"),
+        "name": endpoint.get("name"),
+        "url": endpoint.get("url"),
+        "type": endpoint.get("type"),
+        "enabled": bool(endpoint.get("enabled")),
+        "config": safe_config,
+        "updated_at": endpoint.get("updated_at"),
+        "health": None,
+    }
+    if health_row is not None:
+        health = row_to_dict(health_row)
+        last_check = parse_json_field(health.pop("last_check_json", None))
+        result["health"] = {
+            "state": health.get("state"),
+            "consecutive_failures": health.get("consecutive_failures"),
+            "consecutive_successes": health.get("consecutive_successes"),
+            "total_checks": health.get("total_checks"),
+            "total_successes": health.get("total_successes"),
+            "total_failures": health.get("total_failures"),
+            "avg_response_time_ms": health.get("avg_response_time_ms"),
+            "min_response_time_ms": health.get("min_response_time_ms"),
+            "max_response_time_ms": health.get("max_response_time_ms"),
+            "last_check": last_check,
+            "last_success_at": health.get("last_success_at"),
+            "last_failure_at": health.get("last_failure_at"),
+            "outage_started_at": health.get("outage_started_at"),
+            "recovered_at": health.get("recovered_at"),
+            "active_incident_id": health.get("active_incident_id"),
+            "updated_at": health.get("updated_at"),
+        }
+    return result
+
+
+def incident_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "id": data.get("id"),
+        "endpoint_id": data.get("endpoint_id"),
+        "status": data.get("status"),
+        "started_at": data.get("started_at"),
+        "ended_at": data.get("ended_at"),
+        "confirmed_down_at": data.get("confirmed_down_at"),
+        "failure_type": data.get("failure_type"),
+        "failure_count": data.get("failure_count"),
+        "first_error": data.get("first_error"),
+        "last_error": data.get("last_error"),
+        "monitoring_gap_seconds": data.get("monitoring_gap_seconds"),
+        "close_reason": data.get("close_reason"),
+        "kind": "endpoint",
+    }
+
+
+def systemd_incident_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "id": data.get("id"),
+        "unit_name": data.get("unit_name"),
+        "status": data.get("status"),
+        "started_at": data.get("started_at"),
+        "ended_at": data.get("ended_at"),
+        "failure_type": data.get("failure_type"),
+        "failure_count": data.get("failure_count"),
+        "first_error": data.get("first_error"),
+        "last_error": data.get("last_error"),
+        "close_reason": data.get("close_reason"),
+        "kind": "systemd",
+    }
+
+
+def certificate_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "host": data.get("host"),
+        "port": data.get("port"),
+        "fingerprint_sha256": data.get("fingerprint_sha256"),
+        "issuer": data.get("issuer"),
+        "subject": data.get("subject"),
+        "not_before": data.get("not_before"),
+        "not_after": data.get("not_after"),
+        "days_remaining": data.get("days_remaining"),
+        "hostname_valid": bool(data.get("hostname_valid"))
+        if data.get("hostname_valid") is not None
+        else None,
+        "trust_valid": bool(data.get("trust_valid"))
+        if data.get("trust_valid") is not None
+        else None,
+        "last_checked_at": data.get("last_checked_at"),
+        "last_error": data.get("last_error"),
+    }
+
+
+def service_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "unit_name": data.get("unit_name"),
+        "active_state": data.get("active_state"),
+        "sub_state": data.get("sub_state"),
+        "load_state": data.get("load_state"),
+        "unit_file_state": data.get("unit_file_state"),
+        "classification": data.get("classification"),
+        "is_failed": bool(data.get("is_failed")),
+        "consecutive_unhealthy": data.get("consecutive_unhealthy"),
+        "active_incident_id": data.get("active_incident_id"),
+        "last_checked_at": data.get("last_checked_at"),
+        "failure_started_at": data.get("failure_started_at"),
+    }
+
+
+def notification_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    recipients = parse_json_field(data.get("recipients_json"), [])
+    return {
+        "id": data.get("id"),
+        "dedupe_key": data.get("dedupe_key"),
+        "notification_type": data.get("notification_type"),
+        "subject": data.get("subject"),
+        "recipients": recipients,
+        "status": data.get("status"),
+        "attempts": data.get("attempts"),
+        "max_attempts": data.get("max_attempts"),
+        "next_attempt_at": data.get("next_attempt_at"),
+        "last_error": data.get("last_error"),
+        "created_at": data.get("created_at"),
+        "sent_at": data.get("sent_at"),
+    }
+
+
+def report_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "report_id": data.get("report_id"),
+        "period_start": data.get("period_start"),
+        "period_end": data.get("period_end"),
+        "timezone": data.get("timezone"),
+        "sent_at": data.get("sent_at"),
+        "summary": parse_json_field(data.get("summary_json"), {}),
+    }
+
+
+def health_check_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "id": data.get("id"),
+        "endpoint_id": data.get("endpoint_id"),
+        "success": bool(data.get("success")),
+        "status_code": data.get("status_code"),
+        "response_time_ms": data.get("response_time_ms"),
+        "error_type": data.get("error_type"),
+        "error_message": data.get("error_message"),
+        "checked_at": data.get("checked_at"),
+    }

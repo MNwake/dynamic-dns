@@ -22,6 +22,7 @@ class NotificationPrefs:
     ip_change_alerts: bool = True
     cert_alerts: bool = True
     systemd_alerts: bool = True
+    resource_alerts: bool = True
     daily_report: bool = True
 
 
@@ -37,7 +38,21 @@ class ReportPrefs:
 @dataclass
 class RetentionPrefs:
     health_checks_days: int = 7
+    metric_samples_days: int = 7
+    metric_aggregates_days: int = 90
+    events_days: int = 7
     incidents_days: Optional[int] = None  # None = keep indefinitely
+
+
+@dataclass
+class ResourceAlertPrefs:
+    enabled: bool = True
+    cpu_percent: float = 90.0
+    memory_percent: float = 90.0
+    disk_percent: float = 90.0
+    temperature_c: float = 80.0
+    clear_delta: float = 5.0
+    breach_samples: int = 3
 
 
 @dataclass
@@ -47,11 +62,20 @@ class MonitoringSettings:
     notify_on_cert_renewal: bool = True
     report: ReportPrefs = field(default_factory=ReportPrefs)
     retention: RetentionPrefs = field(default_factory=RetentionPrefs)
+    resource_alerts: ResourceAlertPrefs = field(default_factory=ResourceAlertPrefs)
     ssl_check_interval: int = 43200  # 12 hours
     systemd_check_interval: int = 60
     systemd_failure_threshold: int = 1
     notification_worker_interval: int = 15
     cleanup_interval: int = 3600
+    # Independent schedules (seconds)
+    server_collect_interval: int = 5
+    server_persist_interval: int = 60
+    server_disk_interval: int = 60
+    docker_interval: int = 30
+    software_interval: int = 86400
+    backup_interval: int = 300
+    heartbeat_interval: int = 30
 
 
 def _as_bool(value: Any, name: str) -> bool:
@@ -90,6 +114,9 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         ),
         systemd_alerts=_as_bool(
             n_raw.get("systemd_alerts", True), "notifications.systemd_alerts"
+        ),
+        resource_alerts=_as_bool(
+            n_raw.get("resource_alerts", True), "notifications.resource_alerts"
         ),
         daily_report=_as_bool(
             n_raw.get("daily_report", True), "notifications.daily_report"
@@ -135,7 +162,53 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
             "retention.health_checks_days",
             minimum=1,
         ),
+        metric_samples_days=_as_int(
+            ret_raw.get("metric_samples_days", 7),
+            "retention.metric_samples_days",
+            minimum=1,
+        ),
+        metric_aggregates_days=_as_int(
+            ret_raw.get("metric_aggregates_days", 90),
+            "retention.metric_aggregates_days",
+            minimum=1,
+        ),
+        events_days=_as_int(
+            ret_raw.get("events_days", 7),
+            "retention.events_days",
+            minimum=1,
+        ),
         incidents_days=incidents_days,
+    )
+
+    ra_raw = raw.get("resource_alerts") or {}
+    if not isinstance(ra_raw, dict):
+        raise MonitoringConfigError("resource_alerts must be an object")
+
+    def _as_float(value: Any, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise MonitoringConfigError(f"{name} must be a number")
+        return float(value)
+
+    resource_alerts = ResourceAlertPrefs(
+        enabled=_as_bool(ra_raw.get("enabled", True), "resource_alerts.enabled"),
+        cpu_percent=_as_float(ra_raw.get("cpu_percent", 90), "resource_alerts.cpu_percent"),
+        memory_percent=_as_float(
+            ra_raw.get("memory_percent", 90), "resource_alerts.memory_percent"
+        ),
+        disk_percent=_as_float(
+            ra_raw.get("disk_percent", 90), "resource_alerts.disk_percent"
+        ),
+        temperature_c=_as_float(
+            ra_raw.get("temperature_c", 80), "resource_alerts.temperature_c"
+        ),
+        clear_delta=_as_float(
+            ra_raw.get("clear_delta", 5), "resource_alerts.clear_delta"
+        ),
+        breach_samples=_as_int(
+            ra_raw.get("breach_samples", 3),
+            "resource_alerts.breach_samples",
+            minimum=1,
+        ),
     )
 
     return MonitoringSettings(
@@ -146,6 +219,7 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         ),
         report=report,
         retention=retention,
+        resource_alerts=resource_alerts,
         ssl_check_interval=_as_int(
             raw.get("ssl_check_interval", 43200), "ssl_check_interval", minimum=1
         ),
@@ -166,6 +240,33 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         ),
         cleanup_interval=_as_int(
             raw.get("cleanup_interval", 3600), "cleanup_interval", minimum=1
+        ),
+        server_collect_interval=_as_int(
+            raw.get("server_collect_interval", 5),
+            "server_collect_interval",
+            minimum=1,
+        ),
+        server_persist_interval=_as_int(
+            raw.get("server_persist_interval", 60),
+            "server_persist_interval",
+            minimum=1,
+        ),
+        server_disk_interval=_as_int(
+            raw.get("server_disk_interval", 60),
+            "server_disk_interval",
+            minimum=1,
+        ),
+        docker_interval=_as_int(
+            raw.get("docker_interval", 30), "docker_interval", minimum=1
+        ),
+        software_interval=_as_int(
+            raw.get("software_interval", 86400), "software_interval", minimum=1
+        ),
+        backup_interval=_as_int(
+            raw.get("backup_interval", 300), "backup_interval", minimum=1
+        ),
+        heartbeat_interval=_as_int(
+            raw.get("heartbeat_interval", 30), "heartbeat_interval", minimum=1
         ),
     )
 

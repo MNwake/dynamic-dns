@@ -1,42 +1,54 @@
 # Dynamic DNS
 
-Lightweight Python service for Cloudflare Dynamic DNS plus optional website/API health checks, SSL expiry monitoring, systemd unit observation, SMTP alerts, and daily reports. Designed for Raspberry Pi / Python 3.11 with stdlib-friendly dependencies.
+Cloudflare Dynamic DNS plus host/health monitoring and a read-only Infrastructure API. No website frontend in this repo.
 
 ## Features
 
-- Automatic public IPv4 detection and Cloudflare DNS updates
-- Config-driven HTTP health checks (default 60s interval) with hot reload
-- SQLite persistence (checks, incidents, certificates, notification outbox, daily aggregates)
-- SSL certificate monitoring (default 12h interval)
-- Optional read-only systemd unit monitoring (no auto-restart)
-- Optional Zoho-compatible SMTP alerts and 7:00 AM America/New_York daily reports
-- Systemd service unit and git-based SSH deploy
+- Cloudflare Dynamic DNS (independent of monitoring)
+- HTTP health checks, SSL certs, read-only systemd observation (configured vs discovered)
+- Host metrics via psutil (CPU consecutive non-blocking samples, mem/swap, disk, net, temps)
+- Raspberry Pi hardware via sysfs/`vcgencmd` (temp/throttle/undervoltage/freq/fan; unavailable ≠ 0)
+- Optional SMART (`smartctl -H`) and Docker CLI monitoring
+- Software versions + daily apt simulation (never auto-install)
+- DB/backup informational monitoring + collector heartbeat
+- Resource alerts with hysteresis through NotificationService
+- SQLite history: collect ~5s, persist ~60s; samples 7d / aggregates 90d / incidents indefinite
+- FastAPI Infrastructure API on `127.0.0.1:8095` (`infrastructure-api.service`) + SSE
+
+## Architecture (ports)
+
+| Process | Bind | Role |
+|---------|------|------|
+| `dynamic-dns.service` | n/a | DNS + collectors (writes SQLite) |
+| `infrastructure-api.service` | `127.0.0.1:8095` | Read-only status API + SSE |
+| `websites.service` (other repo) | `127.0.0.1:8003` | Website FastAPI — **separate** |
+
+Status-host Nginx proxies `/api/` and SSE `/api/v1/events` to **8095** with buffering disabled and basic auth. **Public `koesterventures.com` must not expose this API.** Template only: `deploy/nginx-status-api.example.conf` (deploy does not apply live Nginx/DNS).
 
 ## Setup
 
 ```bash
-pip install -r requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env
 cp config/endpoints.example.json config/endpoints.json
 cp config/monitoring.example.json config/monitoring.json
-```
-
-Edit private `.env`, `config/endpoints.json`, and `config/monitoring.json` (all gitignored except examples).
-
-```bash
 python main.py
-python main.py test-email
-python main.py report-preview
-python main.py report-preview --date 2026-03-08
+python infrastructure_api.py
 python -m unittest discover -s tests -v
+python -m compileall -q main.py infrastructure_api.py services/ storage/ api/
 ```
 
-## Notes
+## API (read-only)
 
-- Relative paths resolve against the app directory (`DATABASE_PATH=data/monitoring.db` by default).
-- Health/systemd check history defaults to 7 days; incidents are kept indefinitely.
-- Missing SMTP or health config leaves DNS running.
-- Daily reports cover the previous calendar day in the configured timezone (DST-aware) and persist aggregates so summaries survive check retention cleanup.
+Auth is Nginx basic on the status host. See endpoint list in README history / contract for frontend worker.
+
+Key paths: `/api/v1/overview`, `/server/*`, `/endpoints*`, `/services*`, `/containers`, `/certificates`, `/incidents*`, `/reports*`, `/notifications`, `/dns*`, SSE `/events` (reconnect if silent >45s).
+
+## Pi / host dependencies
+
+- Python 3.11+, `psutil`, `fastapi`, `uvicorn`
+- Optional: `vcgencmd`, `smartctl`, `docker` CLI (no unrestricted socket use from this app)
+- Read-only `systemctl show` / `list-units`
 
 ## Deployment
 
@@ -44,7 +56,7 @@ python -m unittest discover -s tests -v
 ./deploy.sh
 ```
 
-Deploy preserves remote `.env`, endpoint/monitoring configs, and SQLite history. It does not invent production credentials.
+Preserves `.env`, private JSON, SQLite. Installs `dynamic-dns` + `infrastructure-api`, verifies independently. No website build, no live Nginx/DNS changes beyond the existing DDNS updater.
 
 ## Author
 

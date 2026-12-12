@@ -46,6 +46,13 @@ class SystemdUnitHealth:
     last_sub_state: str = "unknown"
     last_load_state: str = "unknown"
     last_unit_file_state: str = "unknown"
+    # Rich read-only fields from systemctl show
+    description: Optional[str] = None
+    main_pid: Optional[int] = None
+    n_restarts: Optional[int] = None
+    active_enter_timestamp: Optional[str] = None
+    fragment_path: Optional[str] = None
+    configured: bool = True
 
 
 def classify_unit_state(
@@ -91,8 +98,19 @@ def classify_unit_state(
     return False, f"unexpected_{active}"
 
 
+_SHOW_PROPERTIES = (
+    "LoadState,ActiveState,SubState,Result,UnitFileState,"
+    "Description,MainPID,NRestarts,ActiveEnterTimestamp,FragmentPath,"
+    "Id,UnitFilePreset"
+)
+
+
 class SystemdMonitorService:
-    """Query systemctl show for configured unit names (including foo@bar)."""
+    """Read-only systemctl observation. Never starts/stops/restarts units.
+
+    Configured units drive incidents/notifications. Discovered units are
+    informational only — inactive discovered units never notify.
+    """
 
     def __init__(
         self,
@@ -100,13 +118,16 @@ class SystemdMonitorService:
         event_callback: Optional[Callable[[SystemdEvent], None]] = None,
         systemctl_runner: Optional[Callable[[list[str]], str]] = None,
         default_failure_threshold: int = 1,
+        discover_running: bool = True,
     ):
         self.storage = storage
         self.event_callback = event_callback
         self.systemctl_runner = systemctl_runner or self._run_systemctl
         self.default_failure_threshold = default_failure_threshold
+        self.discover_running = discover_running
         self.units: list[SystemdUnitConfig] = []
         self._health: dict[str, SystemdUnitHealth] = {}
+        self._discovered: dict[str, dict[str, Any]] = {}
 
     def set_units(self, units: list[SystemdUnitConfig] | list[str]) -> None:
         parsed: list[SystemdUnitConfig] = []
@@ -131,7 +152,128 @@ class SystemdMonitorService:
             event = self.check_unit(unit)
             if event is not None:
                 events.append(event)
+        if self.discover_running:
+            try:
+                self.refresh_discovered()
+            except Exception as error:  # noqa: BLE001
+                logger.warning("systemd discovery failed: %s", error)
         return events
+
+    def refresh_discovered(self) -> dict[str, dict[str, Any]]:
+        """List running units for informational view. No incidents/notifications."""
+
+        configured = {u.unit for u in self.units}
+        discovered: dict[str, dict[str, Any]] = {}
+        try:
+            output = self.systemctl_runner(
+                [
+                    "systemctl",
+                    "list-units",
+                    "--type=service",
+                    "--state=running",
+                    "--no-pager",
+                    "--no-legend",
+                    "--plain",
+                ]
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.debug("list-units failed: %s", error)
+            self._discovered = {}
+            return {}
+
+        for line in output.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            name = parts[0]
+            if not name.endswith(".service"):
+                continue
+            props = self._show_unit(name) or {}
+            discovered[name] = {
+                "unit_name": name,
+                "configured": name in configured,
+                "active_state": props.get("ActiveState", parts[2] if len(parts) > 2 else "active"),
+                "sub_state": props.get("SubState", parts[3] if len(parts) > 3 else "running"),
+                "load_state": props.get("LoadState"),
+                "unit_file_state": props.get("UnitFileState"),
+                "description": props.get("Description"),
+                "main_pid": self._as_int(props.get("MainPID")),
+                "n_restarts": self._as_int(props.get("NRestarts")),
+                "active_enter_timestamp": props.get("ActiveEnterTimestamp") or None,
+                "fragment_path": props.get("FragmentPath") or None,
+                "classification": "discovered_running",
+                "notifications": False,
+            }
+        self._discovered = discovered
+        if self.storage is not None:
+            try:
+                self.storage.save_server_snapshot(
+                    "systemd_discovered",
+                    {
+                        "collected_at": datetime.now(timezone.utc).isoformat(),
+                        "units": list(discovered.values()),
+                    },
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.debug("Failed persisting discovered units: %s", error)
+        return discovered
+
+    def list_configured_states(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for unit in self.units:
+            health = self._health.get(unit.unit)
+            rows.append(
+                {
+                    "unit_name": unit.unit,
+                    "configured": True,
+                    "view": "configured",
+                    "expected_active_states": list(unit.expected_active_states),
+                    "allow_inactive_if_disabled": unit.allow_inactive_if_disabled,
+                    "notifications_enabled": unit.notifications_enabled,
+                    "classification": health.classification if health else "unknown",
+                    "active_state": health.last_active_state if health else None,
+                    "sub_state": health.last_sub_state if health else None,
+                    "load_state": health.last_load_state if health else None,
+                    "unit_file_state": health.last_unit_file_state if health else None,
+                    "description": health.description if health else None,
+                    "main_pid": health.main_pid if health else None,
+                    "n_restarts": health.n_restarts if health else None,
+                    "active_enter_timestamp": (
+                        health.active_enter_timestamp if health else None
+                    ),
+                    "fragment_path": health.fragment_path if health else None,
+                    "consecutive_unhealthy": (
+                        health.consecutive_unhealthy if health else 0
+                    ),
+                    "active_incident_id": (
+                        health.active_incident_id if health else None
+                    ),
+                }
+            )
+        return rows
+
+    def list_discovered_states(self) -> list[dict[str, Any]]:
+        return list(self._discovered.values())
+
+    def services_overview(self) -> dict[str, Any]:
+        return {
+            "configured": self.list_configured_states(),
+            "discovered_running": self.list_discovered_states(),
+            "note": (
+                "Only configured units open incidents/notifications. "
+                "Discovered inactive units are never alerted."
+            ),
+        }
+
+    @staticmethod
+    def _as_int(value: Optional[str]) -> Optional[int]:
+        if value is None or value == "":
+            return None
+        try:
+            number = int(value)
+        except ValueError:
+            return None
+        return number if number != 0 else None
 
     def check_unit(
         self, unit: SystemdUnitConfig | str
@@ -167,7 +309,7 @@ class SystemdMonitorService:
 
         health = self._health.get(unit.unit)
         if health is None:
-            health = SystemdUnitHealth(unit=unit.unit)
+            health = SystemdUnitHealth(unit=unit.unit, configured=True)
             self._health[unit.unit] = health
 
         health.classification = classification
@@ -175,6 +317,13 @@ class SystemdMonitorService:
         health.last_sub_state = sub_state
         health.last_load_state = load_state
         health.last_unit_file_state = unit_file_state
+        if props:
+            health.description = props.get("Description") or None
+            health.main_pid = self._as_int(props.get("MainPID"))
+            health.n_restarts = self._as_int(props.get("NRestarts"))
+            ts = props.get("ActiveEnterTimestamp") or ""
+            health.active_enter_timestamp = ts if ts and ts != "n/a" else None
+            health.fragment_path = props.get("FragmentPath") or None
 
         if self.storage is not None:
             try:
@@ -329,7 +478,7 @@ class SystemdMonitorService:
                     "systemctl",
                     "show",
                     unit_name,
-                    "--property=LoadState,ActiveState,SubState,Result,UnitFileState",
+                    f"--property={_SHOW_PROPERTIES}",
                     "--no-page",
                 ]
             )

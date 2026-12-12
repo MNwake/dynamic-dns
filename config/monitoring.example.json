@@ -5,6 +5,7 @@
     "ip_change_alerts": true,
     "cert_alerts": true,
     "systemd_alerts": true,
+    "resource_alerts": true,
     "daily_report": true
   },
   "certificate_thresholds_days": [30, 14, 7, 3, 1],
@@ -18,11 +19,30 @@
   },
   "retention": {
     "health_checks_days": 7,
+    "metric_samples_days": 7,
+    "metric_aggregates_days": 90,
+    "events_days": 7,
     "incidents_days": null
+  },
+  "resource_alerts": {
+    "enabled": true,
+    "cpu_percent": 90,
+    "memory_percent": 90,
+    "disk_percent": 90,
+    "temperature_c": 80,
+    "clear_delta": 5,
+    "breach_samples": 3
   },
   "ssl_check_interval": 43200,
   "systemd_check_interval": 60,
   "systemd_failure_threshold": 1,
   "notification_worker_interval": 15,
-  "cleanup_interval": 3600
+  "cleanup_interval": 3600,
+  "server_collect_interval": 5,
+  "server_persist_interval": 60,
+  "server_disk_interval": 60,
+  "docker_interval": 30,
+  "software_interval": 86400,
+  "backup_interval": 300,
+  "heartbeat_interval": 30
 }

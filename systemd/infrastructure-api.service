@@ -1,0 +1,20 @@
+[Unit]
+Description=Koester Ventures Infrastructure API (read-only status)
+After=network.target dynamic-dns.service
+Wants=dynamic-dns.service
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_GROUP__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=__INSTALL_DIR__/.env
+ExecStart=__INSTALL_DIR__/.venv/bin/python __INSTALL_DIR__/infrastructure_api.py
+Restart=on-failure
+RestartSec=5
+# Loopback-only API — never expose publicly without Nginx auth on status host
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
