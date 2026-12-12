@@ -145,6 +145,17 @@ class SystemdMonitorService:
             if unit_name not in current:
                 self._abandon(unit_name, reason="removed")
                 self._health.pop(unit_name, None)
+        if self.storage is not None:
+            try:
+                stats = self.storage.reconcile_systemd_units(current)
+                if stats.get("retired") or stats.get("reactivated"):
+                    logger.info(
+                        "systemd storage reconciled (retired=%s reactivated=%s)",
+                        stats.get("retired", 0),
+                        stats.get("reactivated", 0),
+                    )
+            except Exception as error:  # noqa: BLE001
+                logger.error("systemd reconciliation failed: %s", error)
 
     def check_all(self) -> list[SystemdEvent]:
         events: list[SystemdEvent] = []

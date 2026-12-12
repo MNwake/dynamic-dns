@@ -400,7 +400,7 @@ def create_app(
     @app.get("/api/v1/endpoints/{endpoint_id}")
     def get_endpoint(endpoint_id: str):
         store = get_storage()
-        ep = store.get_endpoint(endpoint_id)
+        ep = store.get_endpoint(endpoint_id, include_retired=False)
         if ep is None:
             raise HTTPException(status_code=404, detail="Endpoint not found")
         return endpoint_summary(ep, store.get_endpoint_health(endpoint_id))
@@ -413,7 +413,8 @@ def create_app(
         limit: int = Query(200),
     ):
         store = get_storage()
-        if store.get_endpoint(endpoint_id) is None:
+        # History remains available for retired endpoints.
+        if store.get_endpoint(endpoint_id, include_retired=True) is None:
             raise HTTPException(status_code=404, detail="Endpoint not found")
         limit = _clamp_limit(limit, default=200, maximum=1000)
         end_dt = _parse_dt(end, _utc_now())
