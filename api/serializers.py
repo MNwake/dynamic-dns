@@ -71,12 +71,15 @@ def endpoint_summary(endpoint_row: Any, health_row: Any = None) -> dict[str, Any
         "monitor_ssl": config.get("monitor_ssl"),
         "notifications_enabled": config.get("notifications_enabled"),
     }
+    retired_at = endpoint.get("retired_at")
     result = {
         "id": endpoint.get("id"),
         "name": endpoint.get("name"),
         "url": endpoint.get("url"),
         "type": endpoint.get("type"),
         "enabled": bool(endpoint.get("enabled")),
+        "retired": retired_at is not None,
+        "retired_at": retired_at,
         "config": safe_config,
         "updated_at": endpoint.get("updated_at"),
         "health": None,
@@ -143,6 +146,7 @@ def systemd_incident_dict(row: Any) -> dict[str, Any]:
 
 def certificate_dict(row: Any) -> dict[str, Any]:
     data = row_to_dict(row)
+    retired_at = data.get("retired_at")
     return {
         "host": data.get("host"),
         "port": data.get("port"),
@@ -160,11 +164,14 @@ def certificate_dict(row: Any) -> dict[str, Any]:
         else None,
         "last_checked_at": data.get("last_checked_at"),
         "last_error": data.get("last_error"),
+        "retired": retired_at is not None,
+        "retired_at": retired_at,
     }
 
 
 def service_dict(row: Any) -> dict[str, Any]:
     data = row_to_dict(row)
+    retired_at = data.get("retired_at")
     return {
         "unit_name": data.get("unit_name"),
         "active_state": data.get("active_state"),
@@ -177,6 +184,8 @@ def service_dict(row: Any) -> dict[str, Any]:
         "active_incident_id": data.get("active_incident_id"),
         "last_checked_at": data.get("last_checked_at"),
         "failure_started_at": data.get("failure_started_at"),
+        "retired": retired_at is not None,
+        "retired_at": retired_at,
     }
 
 
