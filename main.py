@@ -641,18 +641,26 @@ class Application:
                 samples = self.server_monitor.drain_pending_samples()
                 if not samples:
                     return
-                # Persist last sample per group for the window (bounded write)
+                # Persist last sample per group for the window (bounded write).
+                # Flatten percent onto payload root so /server/history is chartable
+                # even when clients only read payload.percent (not payload.value).
                 last = samples[-1]
                 for group in ("cpu", "memory", "swap", "network", "load", "temperatures", "pi"):
-                    if last.get(group) is not None:
-                        self.storage.record_server_metric_sample(
-                            group,
-                            {
-                                "value": last[group],
-                                "collected_at": last.get("collected_at"),
-                                "window_samples": len(samples),
-                            },
-                        )
+                    raw = last.get(group)
+                    if raw is None:
+                        continue
+                    payload: dict = {
+                        "value": raw,
+                        "collected_at": last.get("collected_at"),
+                        "window_samples": len(samples),
+                    }
+                    if isinstance(raw, dict) and raw.get("percent") is not None:
+                        payload["percent"] = raw["percent"]
+                        if group == "cpu":
+                            payload["cpu_percent"] = raw["percent"]
+                        elif group == "memory":
+                            payload["memory_percent"] = raw["percent"]
+                    self.storage.record_server_metric_sample(group, payload)
                 self._record_infra_event(
                     "metrics",
                     {
