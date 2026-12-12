@@ -16,9 +16,28 @@ def _utc_now() -> datetime:
 
 
 class SchemaMigrationTests(unittest.TestCase):
-    def test_schema_v3_tables_and_cleanup(self):
+    def test_schema_v4_tables_retired_columns_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = SQLiteStorage(Path(tmp) / "t.db")
+            cols = {
+                row[1]
+                for row in store._conn.execute("PRAGMA table_info(endpoints)").fetchall()
+            }
+            self.assertIn("retired_at", cols)
+            cert_cols = {
+                row[1]
+                for row in store._conn.execute(
+                    "PRAGMA table_info(ssl_certificates)"
+                ).fetchall()
+            }
+            self.assertIn("retired_at", cert_cols)
+            unit_cols = {
+                row[1]
+                for row in store._conn.execute(
+                    "PRAGMA table_info(systemd_service_state)"
+                ).fetchall()
+            }
+            self.assertIn("retired_at", unit_cols)
             store.save_server_snapshot("fast", {"available": True, "cpu": {"percent": 1}})
             store.record_server_metric_sample("cpu", {"value": {"percent": 1}})
             store.record_infrastructure_event("metrics", {"kind": "fast"})

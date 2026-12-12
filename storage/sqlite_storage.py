@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _utc_now() -> datetime:
@@ -101,7 +101,8 @@ class SQLiteStorage:
                     type TEXT NOT NULL,
                     enabled INTEGER NOT NULL,
                     config_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    retired_at TEXT
                 )
                 """
             )
@@ -193,6 +194,7 @@ class SQLiteStorage:
                     last_error TEXT,
                     warned_thresholds_json TEXT NOT NULL DEFAULT '[]',
                     previous_fingerprint TEXT,
+                    retired_at TEXT,
                     PRIMARY KEY(host, port)
                 )
                 """
@@ -266,7 +268,8 @@ class SQLiteStorage:
                     consecutive_unhealthy INTEGER NOT NULL DEFAULT 0,
                     active_incident_id INTEGER,
                     last_checked_at TEXT,
-                    failure_started_at TEXT
+                    failure_started_at TEXT,
+                    retired_at TEXT
                 )
                 """
             )
@@ -443,6 +446,11 @@ class SQLiteStorage:
             self._ensure_column(
                 cur, "systemd_service_state", "active_incident_id", "INTEGER"
             )
+            self._ensure_column(cur, "endpoints", "retired_at", "TEXT")
+            self._ensure_column(cur, "ssl_certificates", "retired_at", "TEXT")
+            self._ensure_column(
+                cur, "systemd_service_state", "retired_at", "TEXT"
+            )
             cur.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
                 ("version", str(SCHEMA_VERSION)),
@@ -483,15 +491,18 @@ class SQLiteStorage:
         with self._cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO endpoints(id, name, url, type, enabled, config_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO endpoints(
+                    id, name, url, type, enabled, config_json, updated_at, retired_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     url=excluded.url,
                     type=excluded.type,
                     enabled=excluded.enabled,
                     config_json=excluded.config_json,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    retired_at=NULL
                 """,
                 (
                     endpoint.id,
@@ -504,10 +515,89 @@ class SQLiteStorage:
                 ),
             )
 
-    def delete_endpoint(self, endpoint_id: str) -> None:
+    def retire_endpoint(self, endpoint_id: str, *, retired_at: Optional[datetime] = None) -> bool:
+        """Soft-retire an endpoint. Preserves health_checks / incidents / aggregates."""
+
+        stamp = _iso(retired_at or _utc_now())
         with self._cursor() as cur:
-            cur.execute("DELETE FROM endpoint_health WHERE endpoint_id = ?", (endpoint_id,))
-            cur.execute("DELETE FROM endpoints WHERE id = ?", (endpoint_id,))
+            cur.execute(
+                """
+                UPDATE endpoints
+                SET retired_at = ?, updated_at = ?
+                WHERE id = ? AND retired_at IS NULL
+                """,
+                (stamp, stamp, endpoint_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_endpoint(self, endpoint_id: str) -> None:
+        """Deprecated hard-delete path; prefer retire_endpoint / reconcile_endpoints."""
+
+        self.retire_endpoint(endpoint_id)
+
+    def reconcile_endpoints(
+        self, configured_ids: set[str] | list[str] | tuple[str, ...]
+    ) -> dict[str, int]:
+        """Retire endpoints missing from config; reactivate rows present in config.
+
+        Transactional and idempotent. Does not delete historical check/incident rows.
+        Newly retired endpoints have active incidents closed with reason ``removed``.
+        """
+
+        active = {str(item) for item in configured_ids}
+        now = _iso(_utc_now())
+        retired = 0
+        reactivated = 0
+        with self._cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute("SELECT id, retired_at FROM endpoints")
+                rows = list(cur.fetchall())
+                for row in rows:
+                    endpoint_id = row["id"]
+                    if endpoint_id in active:
+                        if row["retired_at"] is not None:
+                            cur.execute(
+                                """
+                                UPDATE endpoints
+                                SET retired_at = NULL, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (now, endpoint_id),
+                            )
+                            reactivated += cur.rowcount
+                    elif row["retired_at"] is None:
+                        cur.execute(
+                            """
+                            UPDATE endpoints
+                            SET retired_at = ?, updated_at = ?
+                            WHERE id = ? AND retired_at IS NULL
+                            """,
+                            (now, now, endpoint_id),
+                        )
+                        if cur.rowcount:
+                            retired += cur.rowcount
+                            cur.execute(
+                                """
+                                UPDATE incidents
+                                SET status = ?, ended_at = ?, close_reason = ?
+                                WHERE endpoint_id = ? AND status = 'active'
+                                """,
+                                ("removed", now, "removed", endpoint_id),
+                            )
+                            cur.execute(
+                                """
+                                UPDATE endpoint_health
+                                SET active_incident_id = NULL, updated_at = ?
+                                WHERE endpoint_id = ?
+                                """,
+                                (now, endpoint_id),
+                            )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return {"retired": retired, "reactivated": reactivated}
 
     def save_endpoint_health(self, health: Any) -> None:
         now = _iso(_utc_now())
@@ -573,14 +663,34 @@ class SQLiteStorage:
             cur.execute("SELECT * FROM endpoint_health")
             return list(cur.fetchall())
 
-    def list_endpoints(self) -> list[sqlite3.Row]:
+    def list_endpoints(self, *, include_retired: bool = False) -> list[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute("SELECT * FROM endpoints ORDER BY name")
+            if include_retired:
+                cur.execute("SELECT * FROM endpoints ORDER BY name")
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM endpoints
+                    WHERE retired_at IS NULL
+                    ORDER BY name
+                    """
+                )
             return list(cur.fetchall())
 
-    def get_endpoint(self, endpoint_id: str) -> Optional[sqlite3.Row]:
+    def get_endpoint(
+        self, endpoint_id: str, *, include_retired: bool = True
+    ) -> Optional[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute("SELECT * FROM endpoints WHERE id = ?", (endpoint_id,))
+            if include_retired:
+                cur.execute("SELECT * FROM endpoints WHERE id = ?", (endpoint_id,))
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM endpoints
+                    WHERE id = ? AND retired_at IS NULL
+                    """,
+                    (endpoint_id,),
+                )
             return cur.fetchone()
 
     def get_endpoint_health(self, endpoint_id: str) -> Optional[sqlite3.Row]:
@@ -892,7 +1002,13 @@ class SQLiteStorage:
     def get_active_incidents(self) -> list[sqlite3.Row]:
         with self._cursor() as cur:
             cur.execute(
-                "SELECT * FROM incidents WHERE status = 'active' ORDER BY started_at"
+                """
+                SELECT incidents.* FROM incidents
+                LEFT JOIN endpoints ON endpoints.id = incidents.endpoint_id
+                WHERE incidents.status = 'active'
+                  AND (endpoints.id IS NULL OR endpoints.retired_at IS NULL)
+                ORDER BY incidents.started_at
+                """
             )
             return list(cur.fetchall())
 
@@ -921,8 +1037,8 @@ class SQLiteStorage:
                     host, port, fingerprint_sha256, issuer, subject,
                     not_before, not_after, days_remaining, hostname_valid,
                     trust_valid, last_checked_at, last_error,
-                    warned_thresholds_json, previous_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    warned_thresholds_json, previous_fingerprint, retired_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(host, port) DO UPDATE SET
                     fingerprint_sha256=excluded.fingerprint_sha256,
                     issuer=excluded.issuer,
@@ -935,7 +1051,8 @@ class SQLiteStorage:
                     last_checked_at=excluded.last_checked_at,
                     last_error=excluded.last_error,
                     warned_thresholds_json=excluded.warned_thresholds_json,
-                    previous_fingerprint=excluded.previous_fingerprint
+                    previous_fingerprint=excluded.previous_fingerprint,
+                    retired_at=NULL
                 """,
                 (
                     record["host"],
@@ -971,10 +1088,67 @@ class SQLiteStorage:
             )
             return cur.fetchone()
 
-    def list_certificates(self) -> list[sqlite3.Row]:
+    def list_certificates(
+        self, *, include_retired: bool = False
+    ) -> list[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute("SELECT * FROM ssl_certificates ORDER BY host, port")
+            if include_retired:
+                cur.execute("SELECT * FROM ssl_certificates ORDER BY host, port")
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM ssl_certificates
+                    WHERE retired_at IS NULL
+                    ORDER BY host, port
+                    """
+                )
             return list(cur.fetchall())
+
+    def reconcile_certificates(
+        self,
+        configured: set[tuple[str, int]]
+        | list[tuple[str, int]]
+        | tuple[tuple[str, int], ...],
+    ) -> dict[str, int]:
+        """Retire certificates not in configured (host, port) set; reactivate matches."""
+
+        active = {(str(host), int(port)) for host, port in configured}
+        now = _iso(_utc_now())
+        retired = 0
+        reactivated = 0
+        with self._cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute("SELECT host, port, retired_at FROM ssl_certificates")
+                rows = list(cur.fetchall())
+                for row in rows:
+                    key = (row["host"], int(row["port"]))
+                    if key in active:
+                        if row["retired_at"] is not None:
+                            cur.execute(
+                                """
+                                UPDATE ssl_certificates
+                                SET retired_at = NULL
+                                WHERE host = ? AND port = ?
+                                """,
+                                key,
+                            )
+                            reactivated += cur.rowcount
+                    elif row["retired_at"] is None:
+                        cur.execute(
+                            """
+                            UPDATE ssl_certificates
+                            SET retired_at = ?
+                            WHERE host = ? AND port = ? AND retired_at IS NULL
+                            """,
+                            (now, key[0], key[1]),
+                        )
+                        retired += cur.rowcount
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return {"retired": retired, "reactivated": reactivated}
 
     # ----- notifications -----
 
@@ -1189,12 +1363,77 @@ class SQLiteStorage:
             )
             return cur.fetchone()
 
-    def list_systemd_states(self) -> list[sqlite3.Row]:
+    def list_systemd_states(
+        self, *, include_retired: bool = False
+    ) -> list[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute(
-                "SELECT * FROM systemd_service_state ORDER BY unit_name"
-            )
+            if include_retired:
+                cur.execute(
+                    "SELECT * FROM systemd_service_state ORDER BY unit_name"
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM systemd_service_state
+                    WHERE retired_at IS NULL
+                    ORDER BY unit_name
+                    """
+                )
             return list(cur.fetchall())
+
+    def reconcile_systemd_units(
+        self, configured_units: set[str] | list[str] | tuple[str, ...]
+    ) -> dict[str, int]:
+        """Retire systemd state rows not in configured unit list; reactivate matches."""
+
+        active = {str(item) for item in configured_units}
+        now = _iso(_utc_now())
+        retired = 0
+        reactivated = 0
+        with self._cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute(
+                    "SELECT unit_name, retired_at FROM systemd_service_state"
+                )
+                rows = list(cur.fetchall())
+                for row in rows:
+                    unit_name = row["unit_name"]
+                    if unit_name in active:
+                        if row["retired_at"] is not None:
+                            cur.execute(
+                                """
+                                UPDATE systemd_service_state
+                                SET retired_at = NULL
+                                WHERE unit_name = ?
+                                """,
+                                (unit_name,),
+                            )
+                            reactivated += cur.rowcount
+                    elif row["retired_at"] is None:
+                        cur.execute(
+                            """
+                            UPDATE systemd_service_state
+                            SET retired_at = ?, active_incident_id = NULL
+                            WHERE unit_name = ? AND retired_at IS NULL
+                            """,
+                            (now, unit_name),
+                        )
+                        if cur.rowcount:
+                            retired += cur.rowcount
+                            cur.execute(
+                                """
+                                UPDATE systemd_incidents
+                                SET status = ?, ended_at = ?, close_reason = ?
+                                WHERE unit_name = ? AND status = 'active'
+                                """,
+                                ("removed", now, "removed", unit_name),
+                            )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return {"retired": retired, "reactivated": reactivated}
 
     def save_systemd_state(
         self,
@@ -1226,8 +1465,8 @@ class SQLiteStorage:
                 INSERT INTO systemd_service_state(
                     unit_name, active_state, sub_state, load_state, unit_file_state,
                     classification, is_failed, consecutive_unhealthy,
-                    active_incident_id, last_checked_at, failure_started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    active_incident_id, last_checked_at, failure_started_at, retired_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(unit_name) DO UPDATE SET
                     active_state=excluded.active_state,
                     sub_state=excluded.sub_state,
@@ -1238,7 +1477,8 @@ class SQLiteStorage:
                     consecutive_unhealthy=excluded.consecutive_unhealthy,
                     active_incident_id=excluded.active_incident_id,
                     last_checked_at=excluded.last_checked_at,
-                    failure_started_at=excluded.failure_started_at
+                    failure_started_at=excluded.failure_started_at,
+                    retired_at=NULL
                 """,
                 (
                     unit_name,

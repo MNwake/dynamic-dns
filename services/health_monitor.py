@@ -548,9 +548,11 @@ class HealthMonitorService:
     def get_all_health(self) -> dict[str, EndpointHealth]:
         return dict(self._health)
 
-    def ssl_targets(self) -> list[CertificateTarget]:
+    def ssl_targets(self, *, enabled_only: bool = True) -> list[CertificateTarget]:
+        """SSL check targets. Scheduling uses enabled endpoints; reconcile uses all configured."""
+
         targets: dict[tuple[str, int], CertificateTarget] = {}
-        for endpoint in self.get_endpoints(enabled_only=True):
+        for endpoint in self.get_endpoints(enabled_only=enabled_only):
             if not endpoint.monitor_ssl:
                 continue
             parsed = urlparse(endpoint.url)
@@ -566,6 +568,14 @@ class HealthMonitorService:
         for item in self.additional_certificates:
             targets[(item.host, item.port)] = item
         return list(targets.values())
+
+    def configured_certificate_keys(self) -> set[tuple[str, int]]:
+        """(host, port) keys still present in config (including disabled endpoints)."""
+
+        return {
+            (target.host, target.port)
+            for target in self.ssl_targets(enabled_only=False)
+        }
 
     def load_config(self) -> EndpointsConfig:
         with open(self.config_path, encoding="utf-8") as handle:
@@ -707,12 +717,7 @@ class HealthMonitorService:
             self._endpoints.pop(endpoint_id, None)
             self._health.pop(endpoint_id, None)
             self._fingerprints.pop(endpoint_id, None)
-            if self.storage is not None:
-                try:
-                    self.storage.delete_endpoint(endpoint_id)
-                except Exception as error:  # noqa: BLE001
-                    logger.error("Storage delete endpoint failed: %s", error)
-            logger.info("Health endpoint removed: %s", endpoint_id)
+            logger.info("Health endpoint retired from config: %s", endpoint_id)
 
         for endpoint in parsed.endpoints:
             previous = self._endpoints.get(endpoint.id)
@@ -759,6 +764,7 @@ class HealthMonitorService:
         self.additional_certificates = list(parsed.additional_certificates)
         self.systemd_services = list(parsed.systemd_services)
         self._config_mtime = mtime
+        self._reconcile_persisted_config(next_ids)
 
         if added or removed or updated or state_resets:
             logger.info(
@@ -768,6 +774,35 @@ class HealthMonitorService:
                 len(updated),
                 len(state_resets),
             )
+
+    def _reconcile_persisted_config(self, configured_ids: set[str]) -> None:
+        """Retire SQLite rows no longer in config; never called on failed loads."""
+
+        if self.storage is None:
+            return
+        try:
+            endpoint_stats = self.storage.reconcile_endpoints(configured_ids)
+            if endpoint_stats.get("retired") or endpoint_stats.get("reactivated"):
+                logger.info(
+                    "Endpoint storage reconciled (retired=%s reactivated=%s)",
+                    endpoint_stats.get("retired", 0),
+                    endpoint_stats.get("reactivated", 0),
+                )
+        except Exception as error:  # noqa: BLE001
+            logger.error("Endpoint reconciliation failed: %s", error)
+
+        try:
+            cert_stats = self.storage.reconcile_certificates(
+                self.configured_certificate_keys()
+            )
+            if cert_stats.get("retired") or cert_stats.get("reactivated"):
+                logger.info(
+                    "Certificate storage reconciled (retired=%s reactivated=%s)",
+                    cert_stats.get("retired", 0),
+                    cert_stats.get("reactivated", 0),
+                )
+        except Exception as error:  # noqa: BLE001
+            logger.error("Certificate reconciliation failed: %s", error)
 
     def _abandon_endpoint(self, endpoint_id: str, reason: str) -> None:
         """Close active incidents without treating as recovery."""
