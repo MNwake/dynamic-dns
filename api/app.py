@@ -13,6 +13,7 @@ from typing import Any, AsyncIterator, Optional
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from api.log_stream import log_event_stream
 from api.serializers import (
     certificate_dict,
     count_endpoint_health,
@@ -29,11 +30,13 @@ from api.serializers import (
     systemd_incident_dict,
 )
 from api.sse import EventBroker, STALE_AFTER_SECONDS, event_stream
+from services.logs import LogQuery, LogService
+from services.monitoring_config import MonitoringConfigLoader, MonitoringSettings
 from storage import SQLiteStorage
 
 logger = logging.getLogger(__name__)
 
-API_VERSION = "1.0.0"
+API_VERSION = "1.1.0"
 
 
 def _utc_now() -> datetime:
@@ -63,14 +66,39 @@ def create_app(
     storage: Optional[SQLiteStorage] = None,
     *,
     db_path: Optional[Path | str] = None,
+    log_service: Optional[LogService] = None,
+    monitoring_settings_path: Optional[Path | str] = None,
 ) -> FastAPI:
     broker = EventBroker()
+    settings_path = None
+    if monitoring_settings_path:
+        settings_path = Path(monitoring_settings_path)
+    elif os.getenv("MONITORING_SETTINGS_PATH"):
+        settings_path = Path(os.getenv("MONITORING_SETTINGS_PATH", ""))
+
+    monitoring_loader: Optional[MonitoringConfigLoader] = None
+    if log_service is None:
+        settings = MonitoringSettings()
+        if settings_path and settings_path.is_file():
+            try:
+                monitoring_loader = MonitoringConfigLoader(str(settings_path))
+                settings = monitoring_loader.load()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Monitoring settings unavailable for logs (%s); using defaults",
+                    exc,
+                )
+        log_service = LogService.from_logging_prefs(settings.logging)
+
     state: dict[str, Any] = {
         "storage": storage,
         "db_path": Path(db_path) if db_path else None,
         "broker": broker,
         "started_at": _utc_now().isoformat(),
         "owns_storage": storage is None,
+        "log_service": log_service,
+        "monitoring_loader": monitoring_loader,
+        "monitoring_settings_path": settings_path,
     }
 
     @asynccontextmanager
@@ -115,6 +143,23 @@ def create_app(
             raise HTTPException(status_code=503, detail="Storage unavailable") from exc
         state["storage"] = opened
         return opened
+
+    def get_log_service() -> LogService:
+        service: LogService = state["log_service"]
+        loader: Optional[MonitoringConfigLoader] = state.get("monitoring_loader")
+        if loader is not None:
+            try:
+                if loader.reload_if_changed():
+                    service.reload_settings(loader.settings.logging)
+            except Exception:  # noqa: BLE001
+                logger.debug("Log config hot-reload ignored an error", exc_info=True)
+        return service
+
+    def _split_csv(raw: Optional[str]) -> Optional[list[str]]:
+        if not raw:
+            return None
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        return parts or None
 
     def poll_events(
         after_id: int,
@@ -609,6 +654,195 @@ def create_app(
             poll_events=poll_events,
             last_event_id=cursor,
             event_types=event_types,
+        )
+        return StreamingResponse(
+            generator,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "X-SSE-Stale-After-Seconds": str(int(STALE_AFTER_SECONDS)),
+            },
+        )
+
+    # --- Centralized logs (on-demand; never persisted to SQLite) ---
+
+    @app.get("/api/v1/logs/sources")
+    def list_log_sources(refresh: bool = Query(False)):
+        service = get_log_service()
+        try:
+            sources = service.list_sources(force=refresh)
+        except Exception:  # noqa: BLE001
+            logger.exception("Log source discovery failed")
+            return {"items": [], "count": 0, "errors": ["discovery_failed"]}
+        return {
+            "count": len(sources),
+            "items": sanitize([s.to_dict() for s in sources]),
+        }
+
+    @app.get("/api/v1/logs")
+    def list_logs(
+        sources: Optional[str] = Query(
+            None, description="Comma-separated validated source ids"
+        ),
+        categories: Optional[str] = Query(None),
+        severity: Optional[str] = Query(
+            None, description="Comma-separated severities"
+        ),
+        apps: Optional[str] = Query(None),
+        search: Optional[str] = Query(None, max_length=200),
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        cursor: Optional[str] = Query(None, max_length=512),
+        limit: int = Query(100),
+    ):
+        service = get_log_service()
+        source_ids = _split_csv(sources)
+        if source_ids is not None:
+            valid, invalid = service.validate_source_ids(source_ids)
+            if invalid:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "message": "Unknown or invalid source id(s)",
+                        "invalid": invalid,
+                    },
+                )
+            source_ids = valid
+        if search is not None and "\x00" in search:
+            raise HTTPException(status_code=400, detail="Invalid search")
+        if cursor is not None and ("\x00" in cursor or len(cursor) > 512):
+            raise HTTPException(status_code=400, detail="Invalid cursor")
+
+        # Validate optional datetimes without requiring them.
+        if since:
+            _parse_dt(since, _utc_now())
+        if until:
+            _parse_dt(until, _utc_now())
+
+        try:
+            result = service.query(
+                LogQuery(
+                    source_ids=source_ids,
+                    categories=_split_csv(categories),
+                    severities=_split_csv(severity),
+                    apps=_split_csv(apps),
+                    search=search,
+                    since=since,
+                    until=until,
+                    cursor=cursor,
+                    limit=limit,
+                    timeout_seconds=service.query_timeout_seconds,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Log query failed")
+            return {
+                "count": 0,
+                "limit": service.clamp_limit(limit),
+                "next_cursor": None,
+                "generated_at": _utc_now().isoformat(),
+                "sources": source_ids or [],
+                "errors": [{"error": "query_failed"}],
+                "items": [],
+            }
+        return sanitize(result)
+
+    @app.get("/api/v1/logs/summary")
+    def logs_summary(
+        sources: Optional[str] = Query(None),
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        limit: int = Query(200),
+    ):
+        service = get_log_service()
+        source_ids = _split_csv(sources)
+        if source_ids is not None:
+            valid, invalid = service.validate_source_ids(source_ids)
+            if invalid:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "message": "Unknown or invalid source id(s)",
+                        "invalid": invalid,
+                    },
+                )
+            source_ids = valid
+        if since:
+            _parse_dt(since, _utc_now())
+        if until:
+            _parse_dt(until, _utc_now())
+        try:
+            return sanitize(
+                service.summary(
+                    since=since,
+                    until=until,
+                    source_ids=source_ids,
+                    limit=limit,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Log summary failed")
+            return {
+                "generated_at": _utc_now().isoformat(),
+                "sampled_count": 0,
+                "by_severity": {},
+                "by_source": {},
+                "by_category": {},
+                "errors": [{"error": "summary_failed"}],
+            }
+
+    @app.get("/api/v1/logs/stream")
+    async def logs_stream(
+        sources: Optional[str] = Query(None),
+        limit: int = Query(50),
+    ):
+        service = get_log_service()
+        source_ids = _split_csv(sources)
+        if source_ids is not None:
+            valid, invalid = service.validate_source_ids(source_ids)
+            if invalid:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "message": "Unknown or invalid source id(s)",
+                        "invalid": invalid,
+                    },
+                )
+            source_ids = valid
+
+        prefs = None
+        loader = state.get("monitoring_loader")
+        if loader is not None:
+            prefs = getattr(loader, "settings", None)
+        heartbeat = 15.0
+        poll = 2.0
+        if prefs is not None and getattr(prefs, "logging", None) is not None:
+            heartbeat = float(prefs.logging.stream_heartbeat_seconds)
+            poll = float(prefs.logging.stream_poll_seconds)
+
+        def poll_logs(
+            ids: Optional[list[str]],
+            cursors: dict[str, str],
+            page_limit: int,
+        ) -> list[dict[str, Any]]:
+            try:
+                return service.poll_stream(
+                    source_ids=ids,
+                    after_cursors=cursors,
+                    limit=page_limit,
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("log stream poll error", exc_info=True)
+                return []
+
+        generator = log_event_stream(
+            poll_logs=poll_logs,
+            source_ids=source_ids,
+            heartbeat_seconds=heartbeat,
+            poll_seconds=poll,
+            limit=service.clamp_limit(limit),
         )
         return StreamingResponse(
             generator,

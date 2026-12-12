@@ -14,6 +14,7 @@ Cloudflare Dynamic DNS plus host/health monitoring and a read-only Infrastructur
 - Resource alerts with hysteresis through NotificationService
 - SQLite history: collect ~5s, persist ~60s; samples 7d / aggregates 90d / incidents indefinite
 - FastAPI Infrastructure API on `127.0.0.1:8095` (`infrastructure-api.service`) + SSE
+- On-demand centralized logs (journal/nginx/files/optional Docker) — never duplicated into SQLite
 
 ## Architecture (ports)
 
@@ -44,7 +45,9 @@ python -m compileall -q main.py infrastructure_api.py services/ storage/ api/
 
 Auth is Nginx basic on the status host. See endpoint list in README history / contract for frontend worker.
 
-Key paths: `/api/v1/overview`, `/server/*`, `/endpoints*`, `/services*`, `/containers`, `/certificates`, `/incidents*`, `/reports*`, `/notifications`, `/dns*`, SSE `/events` (reconnect if silent >45s).
+Key paths: `/api/v1/overview`, `/server/*`, `/endpoints*`, `/services*`, `/containers`, `/certificates`, `/incidents*`, `/reports*`, `/notifications`, `/dns*`, SSE `/events` (reconnect if silent >45s), logs `/logs/sources`, `/logs`, `/logs/summary`, SSE `/logs/stream`.
+
+Logging is configured under optional `logging` in `config/monitoring.json` (see `monitoring.example.json`). Raw logs are read on demand only. Least-privilege notes: journal (`systemd-journal`/`adm`), nginx log file read, Docker CLI only when feature-flagged with an explicit container allowlist. Nginx SSE template: `deploy/nginx-status-api.example.conf` (`/api/v1/logs/stream`).
 
 ## Pi / host dependencies
 

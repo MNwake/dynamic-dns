@@ -1,0 +1,3 @@
+2026/12/12 20:00:01 [error] 123#0: *1 open() "/usr/share/nginx/html/missing" failed (2: No such file or directory)
+2026/12/12 20:00:02 [warn] 123#0: *2 an upstream response is buffered to a temporary file
+2026/12/12 20:00:03 [info] 123#0: *3 client closed keepalive connection

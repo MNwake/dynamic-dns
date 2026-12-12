@@ -1,0 +1,5 @@
+2026-12-12T15:00:01+00:00 host sshd[1001]: Accepted publickey for deploy from 203.0.113.10
+2026-12-12T15:00:02+00:00 host sudo: deploy : TTY=pts/0 ; USER=root ; COMMAND=/bin/systemctl status nginx
+2026-12-12T15:00:03+00:00 host app[2002]: INFO started ok
+2026-12-12T15:00:04+00:00 host app[2002]: ERROR failed auth password=hunter2 token=super-secret-token-value
+2026-12-12T15:00:05+00:00 host app[2002]: Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaa.bbb

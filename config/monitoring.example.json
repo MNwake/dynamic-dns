@@ -33,6 +33,61 @@
     "clear_delta": 5,
     "breach_samples": 3
   },
+  "logging": {
+    "enabled": true,
+    "default_limit": 100,
+    "max_limit": 500,
+    "query_timeout_seconds": 5,
+    "stream_poll_seconds": 2,
+    "stream_heartbeat_seconds": 15,
+    "redaction_enabled": true,
+    "discovery_cache_seconds": 5,
+    "allow_roots": ["/var/log", "/opt", "/home", "/srv"],
+    "journal": {
+      "enabled": true,
+      "units": [
+        "dynamic-dns.service",
+        "infrastructure-api.service",
+        "nginx.service",
+        "websites.service"
+      ],
+      "include_syslog": true,
+      "include_kernel": false,
+      "max_lines": 500
+    },
+    "docker": {
+      "enabled": false,
+      "containers": [],
+      "max_lines": 200
+    },
+    "nginx": {
+      "enabled": true,
+      "access_paths": ["/var/log/nginx/access.log"],
+      "error_paths": ["/var/log/nginx/error.log"],
+      "discover": true,
+      "max_lines": 500
+    },
+    "files": [
+      {
+        "id": "auth",
+        "name": "Auth",
+        "category": "system",
+        "path": "/var/log/auth.log"
+      },
+      {
+        "id": "syslog-file",
+        "name": "Syslog file",
+        "category": "system",
+        "path": "/var/log/syslog"
+      },
+      {
+        "id": "letsencrypt",
+        "name": "Let's Encrypt",
+        "category": "letsencrypt",
+        "path": "/var/log/letsencrypt/letsencrypt.log"
+      }
+    ]
+  },
   "ssl_check_interval": 43200,
   "systemd_check_interval": 60,
   "systemd_failure_threshold": 1,

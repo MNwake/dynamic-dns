@@ -31,6 +31,7 @@ __pycache__/
 # Operating system
 .DS_Store
 
-# Logs
+# Logs (runtime only — keep services/logs/ package and test fixtures)
 *.log
-logs/
+!tests/fixtures/**/*.log
+/logs/
