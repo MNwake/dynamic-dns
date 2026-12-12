@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -61,6 +62,32 @@ def create_app(
     *,
     db_path: Optional[Path | str] = None,
 ) -> FastAPI:
+    broker = EventBroker()
+    state: dict[str, Any] = {
+        "storage": storage,
+        "db_path": Path(db_path) if db_path else None,
+        "broker": broker,
+        "started_at": _utc_now().isoformat(),
+        "owns_storage": storage is None,
+    }
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Startup: nothing required; storage opens lazily on first read.
+        yield
+        # Shutdown: end SSE subscribers, then close DB we opened.
+        try:
+            await broker.close_all()
+        except Exception:  # noqa: BLE001
+            logger.debug("SSE broker shutdown ignored an error", exc_info=True)
+        store = state.get("storage")
+        if store is not None and state.get("owns_storage"):
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001
+                pass
+            state["storage"] = None
+
     app = FastAPI(
         title="Infrastructure API",
         version=API_VERSION,
@@ -68,14 +95,8 @@ def create_app(
             "Read-only infrastructure status API. Auth is expected at the "
             "reverse proxy (Nginx basic auth on the status host)."
         ),
+        lifespan=lifespan,
     )
-    broker = EventBroker()
-    state: dict[str, Any] = {
-        "storage": storage,
-        "db_path": Path(db_path) if db_path else None,
-        "broker": broker,
-        "started_at": _utc_now().isoformat(),
-    }
     app.state.infra = state
 
     def get_storage() -> SQLiteStorage:
@@ -599,14 +620,5 @@ def create_app(
                 "X-SSE-Stale-After-Seconds": str(int(STALE_AFTER_SECONDS)),
             },
         )
-
-    @app.on_event("shutdown")
-    def shutdown_storage():
-        store = state.get("storage")
-        if store is not None and storage is None:
-            try:
-                store.close()
-            except Exception:  # noqa: BLE001
-                pass
 
     return app

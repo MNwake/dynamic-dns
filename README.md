@@ -29,6 +29,8 @@ Status-host Nginx proxies `/api/` and SSE `/api/v1/events` to **8095** with buff
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+# Dev/tests (FastAPI TestClient): also install requirements-dev.txt (includes httpx2)
+.venv/bin/pip install -r requirements-dev.txt
 cp .env.example .env
 cp config/endpoints.example.json config/endpoints.json
 cp config/monitoring.example.json config/monitoring.json

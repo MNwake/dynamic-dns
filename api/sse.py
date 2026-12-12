@@ -90,6 +90,25 @@ class EventBroker:
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 
+    async def close_all(self) -> None:
+        """Signal every subscriber to end (graceful SSE shutdown)."""
+
+        async with self._lock:
+            subscribers = list(self._subscribers)
+            self._subscribers.clear()
+        for queue in subscribers:
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    _ = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
 
 async def event_stream(
     *,
