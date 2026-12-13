@@ -1,0 +1,3 @@
+2026-12-12T19:59:58+00:00 INFO dynamic-dns heartbeat ok
+2026-12-12T19:59:59+00:00 WARNING disk percent high
+2026-12-12T20:00:00+00:00 ERROR smtp_password=do-not-leak failed to send

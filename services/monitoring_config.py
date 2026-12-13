@@ -56,6 +56,56 @@ class ResourceAlertPrefs:
 
 
 @dataclass
+class JournalLogPrefs:
+    enabled: bool = True
+    units: tuple[str, ...] = (
+        "dynamic-dns.service",
+        "infrastructure-api.service",
+        "nginx.service",
+        "websites.service",
+    )
+    include_syslog: bool = True
+    include_kernel: bool = False
+    max_lines: int = 500
+
+
+@dataclass
+class DockerLogPrefs:
+    enabled: bool = False
+    containers: tuple[str, ...] = ()
+    max_lines: int = 200
+
+
+@dataclass
+class NginxLogPrefs:
+    enabled: bool = True
+    access_paths: tuple[str, ...] = ("/var/log/nginx/access.log",)
+    error_paths: tuple[str, ...] = ("/var/log/nginx/error.log",)
+    discover: bool = True
+    max_lines: int = 500
+
+
+@dataclass
+class LoggingPrefs:
+    """On-demand log API settings (backwards-compatible optional section)."""
+
+    enabled: bool = True
+    default_limit: int = 100
+    max_limit: int = 500
+    query_timeout_seconds: float = 5.0
+    stream_poll_seconds: float = 2.0
+    stream_heartbeat_seconds: float = 15.0
+    redaction_enabled: bool = True
+    discovery_cache_seconds: int = 5
+    allow_roots: tuple[str, ...] = ("/var/log", "/opt", "/home", "/srv")
+    journal: JournalLogPrefs = field(default_factory=JournalLogPrefs)
+    docker: DockerLogPrefs = field(default_factory=DockerLogPrefs)
+    nginx: NginxLogPrefs = field(default_factory=NginxLogPrefs)
+    # Each file: {id, name, category, path, app?}
+    files: tuple[dict, ...] = field(default_factory=tuple)
+
+
+@dataclass
 class MonitoringSettings:
     notifications: NotificationPrefs = field(default_factory=NotificationPrefs)
     certificate_thresholds_days: tuple[int, ...] = (30, 14, 7, 3, 1)
@@ -63,6 +113,7 @@ class MonitoringSettings:
     report: ReportPrefs = field(default_factory=ReportPrefs)
     retention: RetentionPrefs = field(default_factory=RetentionPrefs)
     resource_alerts: ResourceAlertPrefs = field(default_factory=ResourceAlertPrefs)
+    logging: LoggingPrefs = field(default_factory=LoggingPrefs)
     ssl_check_interval: int = 43200  # 12 hours
     systemd_check_interval: int = 60
     systemd_failure_threshold: int = 1
@@ -211,6 +262,8 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         ),
     )
 
+    logging_prefs = _parse_logging_prefs(raw.get("logging"))
+
     return MonitoringSettings(
         notifications=notifications,
         certificate_thresholds_days=threshold_vals,
@@ -220,6 +273,7 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         report=report,
         retention=retention,
         resource_alerts=resource_alerts,
+        logging=logging_prefs,
         ssl_check_interval=_as_int(
             raw.get("ssl_check_interval", 43200), "ssl_check_interval", minimum=1
         ),
@@ -268,6 +322,167 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         heartbeat_interval=_as_int(
             raw.get("heartbeat_interval", 30), "heartbeat_interval", minimum=1
         ),
+    )
+
+
+def _parse_logging_prefs(raw: Any) -> LoggingPrefs:
+    """Parse optional logging section; missing section keeps defaults."""
+
+    if raw is None:
+        return LoggingPrefs()
+    if not isinstance(raw, dict):
+        raise MonitoringConfigError("logging must be an object")
+
+    def _as_float(value: Any, name: str, minimum: float = 0.1) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise MonitoringConfigError(f"{name} must be a number")
+        number = float(value)
+        if number < minimum:
+            raise MonitoringConfigError(f"{name} must be >= {minimum}")
+        return number
+
+    def _str_tuple(value: Any, name: str) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if not isinstance(value, list):
+            raise MonitoringConfigError(f"{name} must be a list")
+        items: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if text:
+                items.append(text)
+        return tuple(items)
+
+    journal_raw = raw.get("journal") or {}
+    if not isinstance(journal_raw, dict):
+        raise MonitoringConfigError("logging.journal must be an object")
+    docker_raw = raw.get("docker") or {}
+    if not isinstance(docker_raw, dict):
+        raise MonitoringConfigError("logging.docker must be an object")
+    nginx_raw = raw.get("nginx") or {}
+    if not isinstance(nginx_raw, dict):
+        raise MonitoringConfigError("logging.nginx must be an object")
+
+    default_journal = JournalLogPrefs()
+    journal = JournalLogPrefs(
+        enabled=_as_bool(
+            journal_raw.get("enabled", default_journal.enabled),
+            "logging.journal.enabled",
+        ),
+        units=_str_tuple(
+            journal_raw.get("units", list(default_journal.units)),
+            "logging.journal.units",
+        )
+        or default_journal.units,
+        include_syslog=_as_bool(
+            journal_raw.get("include_syslog", True),
+            "logging.journal.include_syslog",
+        ),
+        include_kernel=_as_bool(
+            journal_raw.get("include_kernel", False),
+            "logging.journal.include_kernel",
+        ),
+        max_lines=_as_int(
+            journal_raw.get("max_lines", 500),
+            "logging.journal.max_lines",
+            minimum=1,
+        ),
+    )
+    docker = DockerLogPrefs(
+        enabled=_as_bool(docker_raw.get("enabled", False), "logging.docker.enabled"),
+        containers=_str_tuple(
+            docker_raw.get("containers", []), "logging.docker.containers"
+        ),
+        max_lines=_as_int(
+            docker_raw.get("max_lines", 200),
+            "logging.docker.max_lines",
+            minimum=1,
+        ),
+    )
+    default_nginx = NginxLogPrefs()
+    nginx = NginxLogPrefs(
+        enabled=_as_bool(
+            nginx_raw.get("enabled", True), "logging.nginx.enabled"
+        ),
+        access_paths=_str_tuple(
+            nginx_raw.get("access_paths", list(default_nginx.access_paths)),
+            "logging.nginx.access_paths",
+        )
+        or default_nginx.access_paths,
+        error_paths=_str_tuple(
+            nginx_raw.get("error_paths", list(default_nginx.error_paths)),
+            "logging.nginx.error_paths",
+        )
+        or default_nginx.error_paths,
+        discover=_as_bool(
+            nginx_raw.get("discover", True), "logging.nginx.discover"
+        ),
+        max_lines=_as_int(
+            nginx_raw.get("max_lines", 500),
+            "logging.nginx.max_lines",
+            minimum=1,
+        ),
+    )
+
+    files_raw = raw.get("files") or []
+    if not isinstance(files_raw, list):
+        raise MonitoringConfigError("logging.files must be a list")
+    files: list[dict] = []
+    for idx, item in enumerate(files_raw):
+        if not isinstance(item, dict):
+            raise MonitoringConfigError(f"logging.files[{idx}] must be an object")
+        source_id = str(item.get("id") or "").strip().lower()
+        path = str(item.get("path") or "").strip()
+        if not source_id or not path:
+            raise MonitoringConfigError(
+                f"logging.files[{idx}] requires id and path"
+            )
+        entry = {
+            "id": source_id,
+            "name": str(item.get("name") or source_id),
+            "category": str(item.get("category") or "other").strip().lower(),
+            "path": path,
+        }
+        if item.get("app"):
+            entry["app"] = str(item["app"])
+        files.append(entry)
+
+    allow_roots = _str_tuple(
+        raw.get("allow_roots", ["/var/log", "/opt", "/home", "/srv"]),
+        "logging.allow_roots",
+    )
+
+    return LoggingPrefs(
+        enabled=_as_bool(raw.get("enabled", True), "logging.enabled"),
+        default_limit=_as_int(
+            raw.get("default_limit", 100), "logging.default_limit", minimum=1
+        ),
+        max_limit=_as_int(raw.get("max_limit", 500), "logging.max_limit", minimum=1),
+        query_timeout_seconds=_as_float(
+            raw.get("query_timeout_seconds", 5),
+            "logging.query_timeout_seconds",
+        ),
+        stream_poll_seconds=_as_float(
+            raw.get("stream_poll_seconds", 2),
+            "logging.stream_poll_seconds",
+        ),
+        stream_heartbeat_seconds=_as_float(
+            raw.get("stream_heartbeat_seconds", 15),
+            "logging.stream_heartbeat_seconds",
+        ),
+        redaction_enabled=_as_bool(
+            raw.get("redaction_enabled", True), "logging.redaction_enabled"
+        ),
+        discovery_cache_seconds=_as_int(
+            raw.get("discovery_cache_seconds", 5),
+            "logging.discovery_cache_seconds",
+            minimum=0,
+        ),
+        allow_roots=allow_roots or ("/var/log", "/opt", "/home", "/srv"),
+        journal=journal,
+        docker=docker,
+        nginx=nginx,
+        files=tuple(files),
     )
 
 

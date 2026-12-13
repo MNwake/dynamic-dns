@@ -44,6 +44,9 @@ def main() -> int:
         return 1
 
     db_path = _resolve_path(os.getenv("DATABASE_PATH", "data/monitoring.db"))
+    settings_path = _resolve_path(
+        os.getenv("MONITORING_SETTINGS_PATH", "config/monitoring.json")
+    )
     host = os.getenv("INFRASTRUCTURE_API_HOST", "127.0.0.1")
     port = int(os.getenv("INFRASTRUCTURE_API_PORT", "8095"))
 
@@ -53,7 +56,7 @@ def main() -> int:
             host,
         )
 
-    app = create_app(db_path=db_path)
+    app = create_app(db_path=db_path, monitoring_settings_path=settings_path)
     logger.info(
         "Starting Infrastructure API on %s:%s (db=%s)", host, port, db_path
     )
