@@ -570,12 +570,67 @@ class DnsDiagnosticService:
     def __init__(self, config: Optional[DnsDiagnosticConfig] = None) -> None:
         self.config = config or DnsDiagnosticConfig()
 
+    @staticmethod
+    def _secondary_api_dict(item: ResolverResult) -> dict[str, Any]:
+        """API/contract shape for one secondary resolver result."""
+
+        server = item.resolver
+        if server.startswith("udp:"):
+            server = server[4:]
+        return {
+            "server": server,
+            "ok": item.ok,
+            "addresses": list(item.addrs),
+            "error": item.error,
+            "latency_ms": item.latency_ms,
+            # Internal detail flags retained for classify/debug consumers.
+            "resolver": item.resolver,
+            "addrs": list(item.addrs),
+            "rcode": item.rcode,
+            "timed_out": item.timed_out,
+            "nxdomain": item.nxdomain,
+            "servfail": item.servfail,
+            "network_error": item.network_error,
+        }
+
+    @staticmethod
+    def _http_api_dict(
+        http_result: Optional[dict[str, Any]], *, attempted: bool
+    ) -> Optional[dict[str, Any]]:
+        if http_result is None:
+            return None
+        success = bool(http_result.get("ok"))
+        return {
+            "attempted": attempted,
+            "success": success,
+            "status_code": http_result.get("status_code"),
+            "response_time_ms": http_result.get("response_time_ms"),
+            "error": http_result.get("error"),
+            "resolved_ip": http_result.get("ip"),
+            "sni_host": http_result.get("hostname")
+            or http_result.get("server_hostname"),
+            "cert_validated": bool(
+                http_result.get("check_hostname")
+                and http_result.get("verify_mode") == int(ssl.CERT_REQUIRED)
+                and success
+            )
+            if attempted and http_result.get("verify_mode") is not None
+            else (success if attempted else False),
+            # Flat aliases used by unit tests / callers.
+            "ok": success,
+            "ip": http_result.get("ip"),
+            "hostname": http_result.get("hostname"),
+            "server_hostname": http_result.get("server_hostname"),
+            "verify_mode": http_result.get("verify_mode"),
+            "check_hostname": http_result.get("check_hostname"),
+        }
+
     def diagnose_hostname(self, hostname: str) -> dict[str, Any]:
         """Resolve ``hostname`` via system + secondaries and classify."""
 
         timeout = self.config.timeout
         system = resolve_system(hostname, timeout=timeout)
-        secondaries = [
+        secondary_results = [
             resolve_via_secondary(
                 hostname,
                 resolver,
@@ -584,15 +639,26 @@ class DnsDiagnosticService:
             )
             for resolver in self.config.secondary_resolvers
         ]
-        classification = classify_dns_results(system, secondaries)
+        classification = classify_dns_results(system, secondary_results)
+        secondaries = [self._secondary_api_dict(item) for item in secondary_results]
+        checked_at = datetime.now(timezone.utc).isoformat()
         return {
             "hostname": hostname,
+            "checked_at": checked_at,
+            # Assignment / flat fields
             "system_ok": system.ok,
             "system_addrs": list(system.addrs),
             "system_error": system.error,
-            "secondaries": [item.to_dict() for item in secondaries],
+            "secondaries": secondaries,
+            # API contract fields (health_monitor / Infrastructure API)
+            "system_resolver": {
+                "ok": system.ok,
+                "addresses": list(system.addrs),
+                "error": system.error,
+                "latency_ms": system.latency_ms,
+            },
+            "secondary_resolvers": secondaries,
             "classification": classification,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
         }
 
     def diagnose_check_failure(
@@ -605,36 +671,49 @@ class DnsDiagnosticService:
     ) -> dict[str, Any]:
         """Full diagnostic payload suitable for JSON storage.
 
-        ``is_monitoring_side_dns_failure`` is True when the system resolver
-        fails but secondary DNS succeeds and (when HTTP diagnostics are
-        enabled) an HTTPS probe to a secondary-resolved IP also succeeds —
-        i.e. the site is reachable and local monitoring DNS is the problem.
-        When HTTP diagnostics are disabled, secondary success alone is enough.
+        ``is_monitoring_side_dns_failure`` / ``monitoring_side_failure`` are True
+        when the system resolver fails but secondary DNS succeeds and (when HTTP
+        diagnostics are enabled) an HTTPS probe to a secondary-resolved IP also
+        succeeds — i.e. the site is reachable and local monitoring DNS is the
+        problem. When HTTP diagnostics are disabled, secondary success alone
+        is enough.
         """
 
         parsed = urlparse(url)
         host = hostname or parsed.hostname
+        checked_at = datetime.now(timezone.utc).isoformat()
         if not host:
-            return {
+            empty = {
                 "url": url,
                 "hostname": None,
+                "checked_at": checked_at,
                 "error_type": error_type,
+                "trigger_error_type": error_type,
                 "system_ok": False,
                 "system_addrs": [],
                 "system_error": "URL missing hostname",
                 "secondaries": [],
+                "system_resolver": {
+                    "ok": False,
+                    "addresses": [],
+                    "error": "URL missing hostname",
+                    "latency_ms": None,
+                },
+                "secondary_resolvers": [],
                 "classification": CLASSIFICATION_NETWORK_FAILURE,
                 "http": None,
+                "diagnostic_http": None,
                 "is_monitoring_side_dns_failure": False,
-                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "monitoring_side_failure": False,
             }
+            return empty
 
         dns = self.diagnose_hostname(host)
         secondary_ok = any(item.get("ok") for item in dns["secondaries"])
         secondary_addrs: list[str] = []
         for item in dns["secondaries"]:
             if item.get("ok"):
-                for addr in item.get("addrs") or []:
+                for addr in item.get("addrs") or item.get("addresses") or []:
                     if addr not in secondary_addrs:
                         secondary_addrs.append(addr)
 
@@ -643,24 +722,27 @@ class DnsDiagnosticService:
             if enable_http is None
             else enable_http
         )
-        http_result: Optional[dict[str, Any]] = None
+        raw_http: Optional[dict[str, Any]] = None
         http_ok = False
+        http_attempted = False
         if do_http and secondary_addrs:
             probe_ip = next(
                 (a for a in secondary_addrs if ":" not in a), secondary_addrs[0]
             )
-            http_result = diagnostic_https_get(
+            raw_http = diagnostic_https_get(
                 url, probe_ip, timeout=self.config.timeout
             )
-            http_ok = bool(http_result.get("ok"))
+            http_attempted = True
+            http_ok = bool(raw_http.get("ok"))
         elif do_http and not secondary_addrs:
-            http_result = {
+            raw_http = {
                 "ok": False,
                 "status_code": None,
                 "error": "No secondary-resolved IP for HTTPS probe",
                 "ip": None,
                 "hostname": host,
             }
+            http_attempted = True
 
         if not dns["system_ok"] and secondary_ok:
             if do_http:
@@ -674,16 +756,23 @@ class DnsDiagnosticService:
         if is_monitoring_side:
             classification = CLASSIFICATION_LOCAL_RESOLVER_FAILURE
 
+        http_api = self._http_api_dict(raw_http, attempted=http_attempted)
+
         return {
             "url": url,
             "hostname": host,
+            "checked_at": dns["checked_at"],
             "error_type": error_type,
+            "trigger_error_type": error_type,
             "system_ok": dns["system_ok"],
             "system_addrs": dns["system_addrs"],
             "system_error": dns["system_error"],
             "secondaries": dns["secondaries"],
+            "system_resolver": dns["system_resolver"],
+            "secondary_resolvers": dns["secondary_resolvers"],
             "classification": classification,
-            "http": http_result,
+            "http": http_api,
+            "diagnostic_http": http_api,
             "is_monitoring_side_dns_failure": is_monitoring_side,
-            "checked_at": dns["checked_at"],
+            "monitoring_side_failure": is_monitoring_side,
         }

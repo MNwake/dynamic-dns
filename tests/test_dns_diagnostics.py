@@ -195,6 +195,11 @@ class DiagnoseCheckFailureTests(unittest.TestCase):
             result["classification"], CLASSIFICATION_LOCAL_RESOLVER_FAILURE
         )
         self.assertTrue(result["is_monitoring_side_dns_failure"])
+        self.assertTrue(result["monitoring_side_failure"])
+        self.assertFalse(result["system_resolver"]["ok"])
+        self.assertTrue(result["secondary_resolvers"][0]["ok"])
+        self.assertTrue(result["diagnostic_http"]["success"])
+        self.assertEqual(result["diagnostic_http"]["sni_host"], "monitor.example")
         mock_http.assert_called_once()
         call_args = mock_http.call_args
         self.assertEqual(call_args[0][0], "https://monitor.example/status")
@@ -237,6 +242,7 @@ class DiagnoseCheckFailureTests(unittest.TestCase):
             result["classification"], CLASSIFICATION_MISSING_PUBLIC_DNS
         )
         self.assertFalse(result["is_monitoring_side_dns_failure"])
+        self.assertFalse(result["monitoring_side_failure"])
         mock_http.assert_not_called()
 
     @patch("services.dns_diagnostics.diagnostic_https_get")
