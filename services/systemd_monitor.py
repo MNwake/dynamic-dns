@@ -17,7 +17,7 @@ class SystemdUnitConfig:
     expected_active_states: tuple[str, ...] = ("active",)
     # When true, inactive+disabled/masked is treated as expected (no incident)
     allow_inactive_if_disabled: bool = False
-    failure_threshold: int = 1
+    failure_threshold: int = 2
     notifications_enabled: bool = True
 
 
@@ -91,9 +91,9 @@ def classify_unit_state(
         return False, "inactive"
 
     if active in {"deactivating", "activating", "reloading", "maintenance"}:
-        # Transient transitional states — treat as degraded/unhealthy for
-        # consecutive thresholding, but classify distinctly.
-        return False, active
+        # Transitional — classified distinctly; callers apply startup grace /
+        # threshold before opening confirmed incidents.
+        return False, f"transitional_{active}"
 
     return False, f"unexpected_{active}"
 
@@ -117,17 +117,26 @@ class SystemdMonitorService:
         storage: Optional[Any] = None,
         event_callback: Optional[Callable[[SystemdEvent], None]] = None,
         systemctl_runner: Optional[Callable[[list[str]], str]] = None,
-        default_failure_threshold: int = 1,
+        default_failure_threshold: int = 2,
         discover_running: bool = True,
+        startup_grace_seconds: float = 60.0,
+        started_at_mono: Optional[float] = None,
     ):
+        import time as _time
+
         self.storage = storage
         self.event_callback = event_callback
         self.systemctl_runner = systemctl_runner or self._run_systemctl
         self.default_failure_threshold = default_failure_threshold
         self.discover_running = discover_running
+        self.startup_grace_seconds = max(0.0, float(startup_grace_seconds))
+        self._started_at_mono = (
+            started_at_mono if started_at_mono is not None else _time.monotonic()
+        )
         self.units: list[SystemdUnitConfig] = []
         self._health: dict[str, SystemdUnitHealth] = {}
         self._discovered: dict[str, dict[str, Any]] = {}
+        self._reconciled = False
 
     def set_units(self, units: list[SystemdUnitConfig] | list[str]) -> None:
         parsed: list[SystemdUnitConfig] = []
@@ -353,6 +362,12 @@ class SystemdMonitorService:
 
         event: Optional[SystemdEvent] = None
         threshold = max(1, unit.failure_threshold or self.default_failure_threshold)
+        import time as _time
+
+        in_grace = (
+            (_time.monotonic() - self._started_at_mono) < self.startup_grace_seconds
+        )
+        is_transitional = classification.startswith("transitional_")
 
         if healthy:
             health.consecutive_healthy += 1
@@ -385,10 +400,20 @@ class SystemdMonitorService:
                     notifications_enabled=unit.notifications_enabled,
                 )
         else:
-            health.consecutive_unhealthy += 1
-            health.consecutive_healthy = 0
-            if health.active_incident_id is None:
-                if self.storage is not None:
+            # Startup grace: transitional states do not increment toward outage
+            if in_grace and is_transitional:
+                logger.debug(
+                    "systemd transitional during startup grace: %s (%s)",
+                    unit.unit,
+                    classification,
+                )
+            else:
+                health.consecutive_unhealthy += 1
+                health.consecutive_healthy = 0
+
+            # Open incident only once threshold is met (confirmed)
+            if health.consecutive_unhealthy >= threshold:
+                if health.active_incident_id is None and self.storage is not None:
                     try:
                         health.active_incident_id = (
                             self.storage.open_systemd_incident(
@@ -407,39 +432,49 @@ class SystemdMonitorService:
                         logger.error(
                             "Failed opening systemd incident: %s", error
                         )
-            elif self.storage is not None:
-                try:
-                    self.storage.update_systemd_incident(
-                        health.active_incident_id,
-                        failure_count=health.consecutive_unhealthy,
-                        failure_type=classification,
-                        last_error=(
-                            f"{classification}: {active_state}/{sub_state}"
-                        ),
-                    )
-                except Exception as error:  # noqa: BLE001
-                    logger.error("Failed updating systemd incident: %s", error)
+                elif self.storage is not None and health.active_incident_id:
+                    try:
+                        self.storage.update_systemd_incident(
+                            health.active_incident_id,
+                            failure_count=health.consecutive_unhealthy,
+                            failure_type=classification,
+                            last_error=(
+                                f"{classification}: {active_state}/{sub_state}"
+                            ),
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            "Failed updating systemd incident: %s", error
+                        )
 
-            if health.consecutive_unhealthy == threshold:
-                event = SystemdEvent(
-                    event_type="fail",
-                    unit_name=unit.unit,
-                    active_state=active_state,
-                    sub_state=sub_state,
-                    load_state=load_state,
-                    unit_file_state=unit_file_state,
-                    classification=classification,
-                    message=(
-                        f"systemd unit {unit.unit} unhealthy "
-                        f"({classification}: {active_state}/{sub_state})"
-                    ),
-                    incident_id=health.active_incident_id,
-                    notifications_enabled=unit.notifications_enabled,
-                )
-            elif health.consecutive_unhealthy > threshold:
+                if health.consecutive_unhealthy == threshold:
+                    event = SystemdEvent(
+                        event_type="fail",
+                        unit_name=unit.unit,
+                        active_state=active_state,
+                        sub_state=sub_state,
+                        load_state=load_state,
+                        unit_file_state=unit_file_state,
+                        classification=classification,
+                        message=(
+                            f"systemd unit {unit.unit} unhealthy "
+                            f"({classification}: {active_state}/{sub_state})"
+                        ),
+                        incident_id=health.active_incident_id,
+                        notifications_enabled=unit.notifications_enabled,
+                    )
+                elif health.consecutive_unhealthy > threshold:
+                    logger.debug(
+                        "systemd still unhealthy %s (%s)",
+                        unit.unit,
+                        classification,
+                    )
+            else:
                 logger.debug(
-                    "systemd still unhealthy %s (%s)",
+                    "systemd degraded %s (%s/%s): %s",
                     unit.unit,
+                    health.consecutive_unhealthy,
+                    threshold,
                     classification,
                 )
 

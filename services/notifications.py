@@ -114,6 +114,9 @@ class NotificationService:
     def handle_health_event(self, event: HealthTransitionEvent) -> None:
         if not event.notifications_enabled:
             return
+        # New gate: DEGRADED and unsuccessful-retry paths set should_notify=False
+        if hasattr(event, "should_notify") and not event.should_notify:
+            return
         prefs = self.settings.notifications
         if event.event_type == TransitionType.DEGRADED and not prefs.degradation_alerts:
             return
@@ -123,6 +126,9 @@ class NotificationService:
         elif event.event_type == TransitionType.RECOVERED:
             ntype = "recovery"
             subject = f"[RECOVERY] {event.endpoint_name} is healthy"
+            # Recovery only after delivered outage notify (enforced via should_notify)
+            if hasattr(event, "should_notify") and not event.should_notify:
+                return
         else:
             ntype = "degradation"
             subject = f"[DEGRADED] {event.endpoint_name}"
@@ -159,7 +165,7 @@ class NotificationService:
             f"health:{event.event_type.value}:{event.endpoint_id}:"
             f"{event.incident_id or event.timestamp.isoformat()}"
         )
-        self.enqueue(
+        queued = self.enqueue(
             dedupe_key=dedupe,
             notification_type=ntype,
             subject=subject,
@@ -167,6 +173,20 @@ class NotificationService:
             body_html=f"<html><body>{body_html}</body></html>",
             payload=event.to_dict(),
         )
+        if queued and ntype == "outage" and event.incident_id is not None:
+            # Persist intent; delivery confirmation happens in process_outbox
+            try:
+                if self.storage is not None:
+                    self.storage.set_notification_state(
+                        f"outage_queued:{event.incident_id}",
+                        {
+                            "endpoint_id": event.endpoint_id,
+                            "incident_id": event.incident_id,
+                            "queued_at": event.timestamp.isoformat(),
+                        },
+                    )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed persisting outage notify state: %s", error)
 
     def handle_certificate_event(self, event: CertificateEvent) -> None:
         if not self.settings.notifications.cert_alerts:
@@ -323,6 +343,41 @@ class NotificationService:
                 )
                 self.storage.mark_notification_sent(row["id"])
                 sent += 1
+                # Mark outage notification delivered → unlocks recovery emails
+                try:
+                    import json as _json
+
+                    payload = {}
+                    if row["payload_json"]:
+                        payload = _json.loads(row["payload_json"])
+                    if row["notification_type"] == "outage":
+                        incident_id = payload.get("incident_id")
+                        endpoint_id = payload.get("endpoint_id")
+                        if incident_id is not None:
+                            self.storage.mark_incident_outage_notified(
+                                int(incident_id)
+                            )
+                        if endpoint_id and hasattr(self, "health_monitor_ref"):
+                            ref = getattr(self, "health_monitor_ref", None)
+                            if ref is not None:
+                                ref.mark_outage_notification_delivered(endpoint_id)
+                        elif endpoint_id:
+                            self.storage.set_notification_state(
+                                f"outage_delivered:{endpoint_id}",
+                                {
+                                    "incident_id": incident_id,
+                                    "delivered_at": __import__(
+                                        "datetime"
+                                    ).datetime.now(
+                                        __import__("datetime").timezone.utc
+                                    ).isoformat(),
+                                },
+                            )
+                except Exception as error:  # noqa: BLE001
+                    logger.error(
+                        "Failed marking outage notification delivered: %s",
+                        error,
+                    )
             except Exception as error:  # noqa: BLE001
                 # Never log SMTP password
                 logger.error(

@@ -6,9 +6,12 @@ import errno
 import json
 import logging
 import os
+import random
 import socket
 import ssl
+import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -24,6 +27,13 @@ from urllib.request import (
 )
 
 import certifi
+
+from services.dns_diagnostics import DnsDiagnosticService
+from services.failure_correlation import (
+    CorrelationConfig,
+    FailureCorrelationService,
+    FailureObservation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +67,10 @@ class Endpoint:
     expected_content: Optional[str] = None
     follow_redirects: bool = True
     failure_threshold: int = 3
-    recovery_threshold: int = 1
+    recovery_threshold: int = 2
+    retry_count: int = 2
+    retry_delays_seconds: tuple[float, ...] = (5.0, 15.0)
+    related_services: tuple[str, ...] = ()
     max_response_time_ms: Optional[float] = None
     monitor_ssl: bool = True
     notifications_enabled: bool = True
@@ -77,6 +90,8 @@ class Endpoint:
             self.follow_redirects,
             self.failure_threshold,
             self.recovery_threshold,
+            self.retry_count,
+            self.retry_delays_seconds,
             self.max_response_time_ms,
             self.timeout,
         )
@@ -93,11 +108,73 @@ class HealthCheckResult:
     checked_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
+    classification: Optional[str] = None
+    monitoring_side_failure: bool = False
+    dns_diagnostic: Optional[dict[str, Any]] = None
+    attempt_number: int = 1
+    cycle_id: Optional[str] = None
+    is_cycle_result: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["checked_at"] = self.checked_at.isoformat()
         return data
+
+
+@dataclass
+class CycleResult:
+    """Outcome of one scheduled check cycle (may include retries)."""
+
+    endpoint_id: str
+    success: bool
+    classification: str
+    attempt_count: int
+    retry_count: int
+    attempts: list[HealthCheckResult]
+    cycle_id: str
+    cycle_started_at: datetime
+    cycle_finished_at: datetime
+    response_time_ms: Optional[float] = None
+    status_code: Optional[int] = None
+    error_type: Optional[str] = None
+    error_message: Optional[str] = None
+    dns_diagnostic: Optional[dict[str, Any]] = None
+    monitoring_side_failure: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "success": self.success,
+            "classification": self.classification,
+            "attempt_count": self.attempt_count,
+            "retry_count": self.retry_count,
+            "attempts": [item.to_dict() for item in self.attempts],
+            "cycle_id": self.cycle_id,
+            "cycle_started_at": self.cycle_started_at.isoformat(),
+            "cycle_finished_at": self.cycle_finished_at.isoformat(),
+            "response_time_ms": self.response_time_ms,
+            "status_code": self.status_code,
+            "error_type": self.error_type,
+            "error_message": self.error_message,
+            "dns_diagnostic": self.dns_diagnostic,
+            "monitoring_side_failure": self.monitoring_side_failure,
+        }
+
+    def as_health_check_result(self) -> HealthCheckResult:
+        return HealthCheckResult(
+            endpoint_id=self.endpoint_id,
+            success=self.success,
+            status_code=self.status_code,
+            response_time_ms=self.response_time_ms,
+            error_type=self.error_type,
+            error_message=self.error_message,
+            checked_at=self.cycle_finished_at,
+            classification=self.classification,
+            monitoring_side_failure=self.monitoring_side_failure,
+            dns_diagnostic=self.dns_diagnostic,
+            attempt_number=self.attempt_count,
+            cycle_id=self.cycle_id,
+            is_cycle_result=True,
+        )
 
 
 @dataclass
@@ -109,24 +186,36 @@ class EndpointHealth:
     total_checks: int = 0
     total_successes: int = 0
     total_failures: int = 0
+    total_cycles: int = 0
+    total_cycle_successes: int = 0
+    total_cycle_failures: int = 0
+    total_transient_failures: int = 0
+    total_retries: int = 0
     avg_response_time_ms: Optional[float] = None
     min_response_time_ms: Optional[float] = None
     max_response_time_ms: Optional[float] = None
     last_check: Optional[HealthCheckResult] = None
+    last_cycle: Optional[CycleResult] = None
     last_success_at: Optional[datetime] = None
     last_failure_at: Optional[datetime] = None
+    first_failure_at: Optional[datetime] = None
+    confirmed_down_at: Optional[datetime] = None
     outage_started_at: Optional[datetime] = None
     recovered_at: Optional[datetime] = None
     active_incident_id: Optional[int] = None
+    dns_diagnostic: Optional[dict[str, Any]] = None
+    shared_infra_event_ids: list[int] = field(default_factory=list)
+    outage_notification_delivered: bool = False
     _response_time_sum_ms: float = field(default=0.0, repr=False)
 
     def outage_duration_seconds(
         self, at: Optional[datetime] = None
     ) -> Optional[float]:
-        if self.outage_started_at is None:
+        start = self.first_failure_at or self.outage_started_at
+        if start is None:
             return None
         end = at or datetime.now(timezone.utc)
-        return max(0.0, (end - self.outage_started_at).total_seconds())
+        return max(0.0, (end - start).total_seconds())
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,11 +226,19 @@ class EndpointHealth:
             "total_checks": self.total_checks,
             "total_successes": self.total_successes,
             "total_failures": self.total_failures,
+            "total_cycles": self.total_cycles,
+            "total_cycle_successes": self.total_cycle_successes,
+            "total_cycle_failures": self.total_cycle_failures,
+            "total_transient_failures": self.total_transient_failures,
+            "total_retries": self.total_retries,
             "avg_response_time_ms": self.avg_response_time_ms,
             "min_response_time_ms": self.min_response_time_ms,
             "max_response_time_ms": self.max_response_time_ms,
             "last_check": (
                 self.last_check.to_dict() if self.last_check else None
+            ),
+            "last_cycle": (
+                self.last_cycle.to_dict() if self.last_cycle else None
             ),
             "last_success_at": (
                 self.last_success_at.isoformat()
@@ -153,6 +250,16 @@ class EndpointHealth:
                 if self.last_failure_at
                 else None
             ),
+            "first_failure_at": (
+                self.first_failure_at.isoformat()
+                if self.first_failure_at
+                else None
+            ),
+            "confirmed_down_at": (
+                self.confirmed_down_at.isoformat()
+                if self.confirmed_down_at
+                else None
+            ),
             "outage_started_at": (
                 self.outage_started_at.isoformat()
                 if self.outage_started_at
@@ -162,6 +269,9 @@ class EndpointHealth:
                 self.recovered_at.isoformat() if self.recovered_at else None
             ),
             "active_incident_id": self.active_incident_id,
+            "dns_diagnostic": self.dns_diagnostic,
+            "shared_infra_event_ids": list(self.shared_infra_event_ids),
+            "outage_notification_delivered": self.outage_notification_delivered,
             "outage_duration_seconds": self.outage_duration_seconds(),
         }
 
@@ -179,6 +289,9 @@ class HealthTransitionEvent:
     result: Optional[HealthCheckResult] = None
     incident_id: Optional[int] = None
     notifications_enabled: bool = True
+    should_notify: bool = True
+    classification: Optional[str] = None
+    monitoring_side_failure: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,6 +306,9 @@ class HealthTransitionEvent:
             "result": self.result.to_dict() if self.result else None,
             "incident_id": self.incident_id,
             "notifications_enabled": self.notifications_enabled,
+            "should_notify": self.should_notify,
+            "classification": self.classification,
+            "monitoring_side_failure": self.monitoring_side_failure,
         }
 
 
@@ -273,8 +389,28 @@ def validate_and_parse_config(raw: Any) -> EndpointsConfig:
         defaults.get("failure_threshold", 3), "defaults.failure_threshold"
     )
     default_recovery = _as_positive_int(
-        defaults.get("recovery_threshold", 1), "defaults.recovery_threshold"
+        defaults.get("recovery_threshold", 2), "defaults.recovery_threshold"
     )
+    default_retry_count = defaults.get("retry_count", 2)
+    if (
+        isinstance(default_retry_count, bool)
+        or not isinstance(default_retry_count, int)
+        or default_retry_count < 0
+    ):
+        raise ConfigValidationError("defaults.retry_count must be an integer >= 0")
+    default_retry_delays_raw = defaults.get("retry_delays_seconds", [5, 15])
+    if not isinstance(default_retry_delays_raw, list):
+        raise ConfigValidationError(
+            "defaults.retry_delays_seconds must be a list of positive numbers"
+        )
+    default_retry_delays: tuple[float, ...] = tuple(
+        float(item) for item in default_retry_delays_raw
+    )
+    for delay in default_retry_delays:
+        if delay <= 0:
+            raise ConfigValidationError(
+                "defaults.retry_delays_seconds values must be > 0"
+            )
     default_codes = _as_status_codes(
         defaults.get("expected_status_codes", [200]),
         "defaults.expected_status_codes",
@@ -345,6 +481,32 @@ def validate_and_parse_config(raw: Any) -> EndpointsConfig:
                 f"{prefix}.expected_content must be a string when set"
             )
 
+        retry_count = item.get("retry_count", default_retry_count)
+        if (
+            isinstance(retry_count, bool)
+            or not isinstance(retry_count, int)
+            or retry_count < 0
+        ):
+            raise ConfigValidationError(
+                f"{prefix}.retry_count must be an integer >= 0"
+            )
+        retry_delays_raw = item.get(
+            "retry_delays_seconds", list(default_retry_delays)
+        )
+        if not isinstance(retry_delays_raw, list):
+            raise ConfigValidationError(
+                f"{prefix}.retry_delays_seconds must be a list"
+            )
+        retry_delays = tuple(float(d) for d in retry_delays_raw)
+        related_raw = item.get("related_services") or []
+        if not isinstance(related_raw, list):
+            raise ConfigValidationError(
+                f"{prefix}.related_services must be a list"
+            )
+        related_services = tuple(
+            str(svc).strip() for svc in related_raw if str(svc).strip()
+        )
+
         endpoints.append(
             Endpoint(
                 id=endpoint_id,
@@ -378,6 +540,9 @@ def validate_and_parse_config(raw: Any) -> EndpointsConfig:
                     item.get("recovery_threshold", default_recovery),
                     f"{prefix}.recovery_threshold",
                 ),
+                retry_count=retry_count,
+                retry_delays_seconds=retry_delays or default_retry_delays,
+                related_services=related_services,
                 max_response_time_ms=_as_optional_positive_number(
                     item.get("max_response_time_ms", default_max_rt),
                     f"{prefix}.max_response_time_ms",
@@ -440,7 +605,7 @@ def validate_and_parse_config(raw: Any) -> EndpointsConfig:
             raise ConfigValidationError(
                 f"{prefix}.expected_active_states must be strings"
             )
-        failure_threshold = item.get("failure_threshold", 1)
+        failure_threshold = item.get("failure_threshold", 2)
         if (
             isinstance(failure_threshold, bool)
             or not isinstance(failure_threshold, int)
@@ -511,11 +676,19 @@ class HealthMonitorService:
         transition_callback: Optional[
             Callable[[HealthTransitionEvent], None]
         ] = None,
+        dns_diagnostics: Optional[DnsDiagnosticService] = None,
+        correlation: Optional[FailureCorrelationService] = None,
+        retry_jitter_ratio: float = 0.2,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ):
         self.config_path = config_path
         self.storage = storage
         self.transition_callback = transition_callback
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
+        self.dns_diagnostics = dns_diagnostics or DnsDiagnosticService()
+        self.correlation = correlation or FailureCorrelationService(storage=storage)
+        self.retry_jitter_ratio = max(0.0, retry_jitter_ratio)
+        self.sleep_fn = sleep_fn or time.sleep
 
         self._endpoints: dict[str, Endpoint] = {}
         self._health: dict[str, EndpointHealth] = {}
@@ -523,8 +696,10 @@ class HealthMonitorService:
         self._config_mtime: Optional[float] = None
         self._config_loaded = False
         self.additional_certificates: list[CertificateTarget] = []
-        self.systemd_services: list[str] = []
+        self.systemd_services: list[Any] = []
         self._config_listeners: list[Callable[[], None]] = []
+        self._cycle_locks: dict[str, threading.Lock] = {}
+        self._cycle_locks_guard = threading.Lock()
 
     @property
     def config_loaded(self) -> bool:
@@ -676,17 +851,83 @@ class HealthMonitorService:
                     else None
                 )
                 health.active_incident_id = row["active_incident_id"]
+                for key, attr in (
+                    ("total_cycles", "total_cycles"),
+                    ("total_cycle_successes", "total_cycle_successes"),
+                    ("total_cycle_failures", "total_cycle_failures"),
+                    ("total_transient_failures", "total_transient_failures"),
+                    ("total_retries", "total_retries"),
+                    ("outage_notification_delivered", "outage_notification_delivered"),
+                ):
+                    if key in row.keys() and row[key] is not None:
+                        setattr(
+                            health,
+                            attr,
+                            bool(row[key])
+                            if attr == "outage_notification_delivered"
+                            else int(row[key]),
+                        )
+                if "first_failure_at" in row.keys() and row["first_failure_at"]:
+                    health.first_failure_at = datetime.fromisoformat(
+                        row["first_failure_at"]
+                    )
+                if "confirmed_down_at" in row.keys() and row["confirmed_down_at"]:
+                    health.confirmed_down_at = datetime.fromisoformat(
+                        row["confirmed_down_at"]
+                    )
+                if "last_cycle_json" in row.keys() and row["last_cycle_json"]:
+                    try:
+                        health.last_cycle = None  # lightweight; last_check enough
+                        payload = json.loads(row["last_cycle_json"])
+                        health.dns_diagnostic = payload.get("dns_diagnostic")
+                    except (TypeError, json.JSONDecodeError):
+                        pass
+                if "dns_diagnostic_json" in row.keys() and row["dns_diagnostic_json"]:
+                    try:
+                        health.dns_diagnostic = json.loads(
+                            row["dns_diagnostic_json"]
+                        )
+                    except (TypeError, json.JSONDecodeError):
+                        pass
 
             for incident in self.storage.get_active_incidents():
                 endpoint_id = incident["endpoint_id"]
                 health = self._health.get(endpoint_id)
                 if health is None:
                     continue
+                # Only restore confirmed incidents onto health state
+                severity = None
+                if "severity" in incident.keys():
+                    severity = incident["severity"]
+                confirmed = incident["confirmed_down_at"]
+                if severity == "transient" or (
+                    severity is None and not confirmed and health.state != HealthState.DOWN
+                ):
+                    # Stale unconfirmed open incident — close on reconcile
+                    try:
+                        self.storage.close_incident(
+                            incident["id"],
+                            datetime.now(timezone.utc),
+                            close_reason="reconciled_unconfirmed",
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error(
+                            "Failed reconciling unconfirmed incident: %s", error
+                        )
+                    continue
                 health.active_incident_id = incident["id"]
+                health.state = HealthState.DOWN
                 if health.outage_started_at is None:
                     health.outage_started_at = datetime.fromisoformat(
                         incident["started_at"]
                     )
+                if health.first_failure_at is None:
+                    raw_first = incident["started_at"]
+                    if "first_failure_at" in incident.keys() and incident["first_failure_at"]:
+                        raw_first = incident["first_failure_at"]
+                    health.first_failure_at = datetime.fromisoformat(raw_first)
+                if confirmed and health.confirmed_down_at is None:
+                    health.confirmed_down_at = datetime.fromisoformat(confirmed)
             logger.info("Restored health state and active incidents from SQLite")
         except Exception as error:  # noqa: BLE001
             logger.error(
@@ -1050,38 +1291,45 @@ class HealthMonitorService:
             error_message=message,
         )
 
-    def apply_result(
-        self, endpoint: Endpoint, result: HealthCheckResult
-    ) -> Optional[HealthTransitionEvent]:
-        health = self._health.get(endpoint.id)
-        if health is None:
-            health = EndpointHealth(endpoint_id=endpoint.id)
-            self._health[endpoint.id] = health
+    def _cycle_lock(self, endpoint_id: str) -> threading.Lock:
+        with self._cycle_locks_guard:
+            lock = self._cycle_locks.get(endpoint_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._cycle_locks[endpoint_id] = lock
+            return lock
 
-        previous_state = health.state
-        health.total_checks += 1
-        health.last_check = result
+    def _retry_delay(self, endpoint: Endpoint, attempt_index: int) -> float:
+        delays = endpoint.retry_delays_seconds or (5.0, 15.0)
+        base = delays[min(attempt_index, len(delays) - 1)]
+        if self.retry_jitter_ratio <= 0:
+            return base
+        jitter = base * self.retry_jitter_ratio * random.random()
+        return base + jitter
 
-        if result.response_time_ms is not None:
-            health._response_time_sum_ms += result.response_time_ms
-            health.avg_response_time_ms = (
-                health._response_time_sum_ms / health.total_checks
+    def _persist_attempt(self, result: HealthCheckResult) -> None:
+        if self.storage is None:
+            return
+        try:
+            self.storage.record_health_check(
+                result.endpoint_id,
+                result.success,
+                result.status_code,
+                result.response_time_ms,
+                result.error_type,
+                result.error_message,
+                result.checked_at,
+                cycle_id=result.cycle_id,
+                attempt_number=result.attempt_number,
+                is_cycle_result=result.is_cycle_result,
+                classification=result.classification,
+                monitoring_side_failure=result.monitoring_side_failure,
             )
-            if (
-                health.min_response_time_ms is None
-                or result.response_time_ms < health.min_response_time_ms
-            ):
-                health.min_response_time_ms = result.response_time_ms
-            if (
-                health.max_response_time_ms is None
-                or result.response_time_ms > health.max_response_time_ms
-            ):
-                health.max_response_time_ms = result.response_time_ms
-
-        if self.storage is not None:
+        except TypeError:
+            # Older storage signature during partial upgrades
             try:
                 self.storage.record_health_check(
-                    endpoint.id,
+                    result.endpoint_id,
                     result.success,
                     result.status_code,
                     result.response_time_ms,
@@ -1091,70 +1339,239 @@ class HealthMonitorService:
                 )
             except Exception as error:  # noqa: BLE001
                 logger.error("Failed to persist health check: %s", error)
+        except Exception as error:  # noqa: BLE001
+            logger.error("Failed to persist health check: %s", error)
+
+    def run_check_cycle(self, endpoint_id: str) -> Optional[CycleResult]:
+        endpoint = self._endpoints.get(endpoint_id)
+        if endpoint is None or not endpoint.enabled:
+            return None
+
+        lock = self._cycle_lock(endpoint_id)
+        if not lock.acquire(blocking=False):
+            logger.debug("Skipping overlapping check for %s", endpoint_id)
+            return None
+        try:
+            cycle_id = uuid.uuid4().hex
+            cycle_started = datetime.now(timezone.utc)
+            attempts: list[HealthCheckResult] = []
+            max_attempts = 1 + max(0, endpoint.retry_count)
+            dns_diagnostic: Optional[dict[str, Any]] = None
+            monitoring_side = False
+
+            for attempt_number in range(1, max_attempts + 1):
+                result = self.check_endpoint(endpoint)
+                result.attempt_number = attempt_number
+                result.cycle_id = cycle_id
+                result.is_cycle_result = False
+                result.classification = result.error_type or (
+                    "ok" if result.success else "connection"
+                )
+
+                if (
+                    not result.success
+                    and result.error_type == "dns"
+                    and self.dns_diagnostics is not None
+                ):
+                    try:
+                        dns_diagnostic = self.dns_diagnostics.diagnose_check_failure(
+                            endpoint.url, result.error_type
+                        )
+                        result.dns_diagnostic = dns_diagnostic
+                        if dns_diagnostic.get("monitoring_side_failure"):
+                            monitoring_side = True
+                            result.monitoring_side_failure = True
+                            result.classification = "monitoring_dns"
+                            # Website reachable via secondary — cycle success
+                            result = HealthCheckResult(
+                                endpoint_id=endpoint.id,
+                                success=True,
+                                status_code=(
+                                    (dns_diagnostic.get("diagnostic_http") or {}).get(
+                                        "status_code"
+                                    )
+                                ),
+                                response_time_ms=result.response_time_ms,
+                                error_type="monitoring_dns",
+                                error_message=(
+                                    "System resolver failed; secondary DNS "
+                                    "(and optional diagnostic HTTP) succeeded"
+                                ),
+                                checked_at=result.checked_at,
+                                classification="monitoring_dns",
+                                monitoring_side_failure=True,
+                                dns_diagnostic=dns_diagnostic,
+                                attempt_number=attempt_number,
+                                cycle_id=cycle_id,
+                                is_cycle_result=False,
+                            )
+                    except Exception as error:  # noqa: BLE001
+                        logger.error("DNS diagnostic failed: %s", error)
+
+                attempts.append(result)
+                self._persist_attempt(result)
+
+                if result.success:
+                    break
+                if attempt_number < max_attempts:
+                    self.sleep_fn(self._retry_delay(endpoint, attempt_number - 1))
+
+            final = attempts[-1]
+            cycle_finished = datetime.now(timezone.utc)
+            cycle = CycleResult(
+                endpoint_id=endpoint.id,
+                success=final.success,
+                classification=final.classification or (
+                    "ok" if final.success else (final.error_type or "connection")
+                ),
+                attempt_count=len(attempts),
+                retry_count=max(0, len(attempts) - 1),
+                attempts=attempts,
+                cycle_id=cycle_id,
+                cycle_started_at=cycle_started,
+                cycle_finished_at=cycle_finished,
+                response_time_ms=final.response_time_ms,
+                status_code=final.status_code,
+                error_type=final.error_type,
+                error_message=final.error_message,
+                dns_diagnostic=dns_diagnostic or final.dns_diagnostic,
+                monitoring_side_failure=monitoring_side or final.monitoring_side_failure,
+            )
+            cycle_result = cycle.as_health_check_result()
+            self._persist_attempt(cycle_result)
+            self.apply_cycle_result(endpoint, cycle)
+            return cycle
+        finally:
+            lock.release()
+
+    def apply_result(
+        self, endpoint: Endpoint, result: HealthCheckResult
+    ) -> Optional[HealthTransitionEvent]:
+        """Apply a single attempt as a one-attempt cycle (tests / direct calls)."""
+
+        cycle = CycleResult(
+            endpoint_id=endpoint.id,
+            success=result.success,
+            classification=result.classification
+            or (result.error_type or ("ok" if result.success else "connection")),
+            attempt_count=1,
+            retry_count=0,
+            attempts=[result],
+            cycle_id=result.cycle_id or uuid.uuid4().hex,
+            cycle_started_at=result.checked_at,
+            cycle_finished_at=result.checked_at,
+            response_time_ms=result.response_time_ms,
+            status_code=result.status_code,
+            error_type=result.error_type,
+            error_message=result.error_message,
+            dns_diagnostic=result.dns_diagnostic,
+            monitoring_side_failure=result.monitoring_side_failure,
+        )
+        return self.apply_cycle_result(endpoint, cycle)
+
+    def apply_cycle_result(
+        self, endpoint: Endpoint, cycle: CycleResult
+    ) -> Optional[HealthTransitionEvent]:
+        health = self._health.get(endpoint.id)
+        if health is None:
+            health = EndpointHealth(endpoint_id=endpoint.id)
+            self._health[endpoint.id] = health
+
+        previous_state = health.state
+        result = cycle.as_health_check_result()
+        health.total_cycles += 1
+        health.total_retries += cycle.retry_count
+        health.last_cycle = cycle
+        health.last_check = result
+        if cycle.dns_diagnostic is not None:
+            health.dns_diagnostic = cycle.dns_diagnostic
+
+        # Raw attempt counters
+        for attempt in cycle.attempts:
+            health.total_checks += 1
+            if attempt.success:
+                health.total_successes += 1
+            else:
+                health.total_failures += 1
+            if attempt.response_time_ms is not None:
+                health._response_time_sum_ms += attempt.response_time_ms
+                checked = max(1, health.total_checks)
+                health.avg_response_time_ms = (
+                    health._response_time_sum_ms / checked
+                )
+                if (
+                    health.min_response_time_ms is None
+                    or attempt.response_time_ms < health.min_response_time_ms
+                ):
+                    health.min_response_time_ms = attempt.response_time_ms
+                if (
+                    health.max_response_time_ms is None
+                    or attempt.response_time_ms > health.max_response_time_ms
+                ):
+                    health.max_response_time_ms = attempt.response_time_ms
 
         event: Optional[HealthTransitionEvent] = None
-        now = result.checked_at
+        now = cycle.cycle_finished_at
 
-        if result.success:
-            health.total_successes += 1
+        # Monitoring-side DNS success: not website downtime
+        if cycle.success and cycle.monitoring_side_failure:
+            health.total_cycle_successes += 1
+            health.total_transient_failures += 1
+            health.consecutive_failures = 0
+            health.consecutive_successes += 1
+            health.last_success_at = now
+            if self.correlation is not None:
+                self.correlation.observe(
+                    FailureObservation(
+                        endpoint_id=endpoint.id,
+                        error_type="monitoring_dns",
+                        classification="monitoring_dns",
+                        related_services=endpoint.related_services,
+                        timestamp=now,
+                        monitoring_side_failure=True,
+                    )
+                )
+                health.shared_infra_event_ids = (
+                    self.correlation.active_event_ids_for(endpoint.id)
+                )
+            if previous_state == HealthState.UNKNOWN:
+                health.state = HealthState.HEALTHY
+            elif previous_state == HealthState.DEGRADED:
+                if health.consecutive_successes >= endpoint.recovery_threshold:
+                    health.state = HealthState.HEALTHY
+                    health.first_failure_at = None
+                    health.outage_started_at = None
+                    logger.info(
+                        "DEGRADED cleared for %s after monitoring-side DNS recovery "
+                        "(no outage recovery notification)",
+                        endpoint.name,
+                    )
+            elif previous_state != HealthState.DOWN:
+                health.state = HealthState.HEALTHY
+            # If DOWN, monitoring-side success still counts toward recovery
+            if previous_state == HealthState.DOWN:
+                if health.consecutive_successes >= endpoint.recovery_threshold:
+                    event = self._recover_from_down(
+                        endpoint, health, previous_state, result, now
+                    )
+            self._persist_health(health)
+            self._emit(event)
+            return event
+
+        if cycle.success:
+            health.total_cycle_successes += 1
             health.consecutive_successes += 1
             health.consecutive_failures = 0
             health.last_success_at = now
+            if self.correlation is not None:
+                self.correlation.observe_success(endpoint.id, at=now)
+                health.shared_infra_event_ids = []
 
-            if previous_state in {HealthState.DOWN, HealthState.DEGRADED}:
-                if (
-                    health.consecutive_successes
-                    >= endpoint.recovery_threshold
-                ):
-                    duration = health.outage_duration_seconds(at=now)
-                    incident_id = health.active_incident_id
-                    if (
-                        self.storage is not None
-                        and incident_id is not None
-                    ):
-                        try:
-                            self.storage.close_incident(
-                                incident_id, now, close_reason="recovered"
-                            )
-                        except Exception as error:  # noqa: BLE001
-                            logger.error(
-                                "Failed to close recovered incident: %s", error
-                            )
-                    was_down = previous_state == HealthState.DOWN
-                    health.state = HealthState.HEALTHY
-                    health.recovered_at = now
-                    health.outage_started_at = None
-                    health.active_incident_id = None
-                    if was_down or previous_state == HealthState.DEGRADED:
-                        event = HealthTransitionEvent(
-                            endpoint_id=endpoint.id,
-                            endpoint_name=endpoint.name,
-                            event_type=TransitionType.RECOVERED,
-                            previous_state=previous_state,
-                            new_state=health.state,
-                            timestamp=now,
-                            message=(
-                                f"{endpoint.name} recovered"
-                                + (
-                                    f" after {duration:.0f}s"
-                                    if duration is not None
-                                    else ""
-                                )
-                            ),
-                            outage_duration_seconds=duration,
-                            result=result,
-                            incident_id=incident_id,
-                            notifications_enabled=endpoint.notifications_enabled,
-                        )
-                        logger.info(
-                            "RECOVERY: %s is healthy again%s",
-                            endpoint.name,
-                            (
-                                f" (outage {duration:.0f}s)"
-                                if duration is not None
-                                else ""
-                            ),
-                        )
+            if previous_state == HealthState.DOWN:
+                if health.consecutive_successes >= endpoint.recovery_threshold:
+                    event = self._recover_from_down(
+                        endpoint, health, previous_state, result, now
+                    )
                 else:
                     logger.debug(
                         "Recovery progress %s (%s/%s)",
@@ -1162,8 +1579,27 @@ class HealthMonitorService:
                         health.consecutive_successes,
                         endpoint.recovery_threshold,
                     )
+            elif previous_state == HealthState.DEGRADED:
+                if health.consecutive_successes >= endpoint.recovery_threshold:
+                    # DEGRADED → HEALTHY is NOT outage recovery — no email
+                    health.state = HealthState.HEALTHY
+                    health.first_failure_at = None
+                    health.outage_started_at = None
+                    health.recovered_at = now
+                    logger.info(
+                        "DEGRADED→HEALTHY for %s (no recovery notification)",
+                        endpoint.name,
+                    )
+                else:
+                    logger.debug(
+                        "Degraded recovery progress %s (%s/%s)",
+                        endpoint.name,
+                        health.consecutive_successes,
+                        endpoint.recovery_threshold,
+                    )
             else:
                 health.state = HealthState.HEALTHY
+                health.first_failure_at = None
                 logger.debug(
                     "OK %s status=%s time=%.1fms",
                     endpoint.name,
@@ -1171,42 +1607,83 @@ class HealthMonitorService:
                     result.response_time_ms or 0.0,
                 )
         else:
-            health.total_failures += 1
+            health.total_cycle_failures += 1
             health.consecutive_failures += 1
             health.consecutive_successes = 0
             health.last_failure_at = now
-
-            # Incident starts at first failed check
-            if health.active_incident_id is None:
+            if health.first_failure_at is None:
+                health.first_failure_at = now
                 health.outage_started_at = now
-                if self.storage is not None:
+
+            if self.correlation is not None:
+                shared = self.correlation.observe(
+                    FailureObservation(
+                        endpoint_id=endpoint.id,
+                        error_type=result.error_type,
+                        classification=cycle.classification,
+                        related_services=endpoint.related_services,
+                        timestamp=now,
+                        monitoring_side_failure=False,
+                    )
+                )
+                health.shared_infra_event_ids = (
+                    self.correlation.active_event_ids_for(endpoint.id)
+                )
+                if shared and self.storage is not None:
                     try:
-                        health.active_incident_id = self.storage.open_incident(
-                            endpoint.id,
-                            now,
-                            result.error_type,
-                            result.error_message,
+                        self.storage.record_infrastructure_event(
+                            "infra", shared
                         )
                     except Exception as error:  # noqa: BLE001
-                        logger.error("Failed to open incident: %s", error)
-            elif self.storage is not None:
-                try:
-                    self.storage.update_incident(
-                        health.active_incident_id,
-                        failure_count=health.consecutive_failures,
-                        failure_type=result.error_type,
-                        last_error=result.error_message,
-                    )
-                except Exception as error:  # noqa: BLE001
-                    logger.error("Failed to update incident: %s", error)
+                        logger.error("Failed recording infra event: %s", error)
 
             if health.consecutive_failures >= endpoint.failure_threshold:
                 if previous_state != HealthState.DOWN:
                     health.state = HealthState.DOWN
-                    if self.storage is not None and health.active_incident_id:
+                    health.confirmed_down_at = now
+                    health.outage_notification_delivered = False
+                    # Open confirmed incident only at threshold
+                    if health.active_incident_id is None and self.storage is not None:
+                        try:
+                            health.active_incident_id = self.storage.open_incident(
+                                endpoint.id,
+                                health.first_failure_at or now,
+                                result.error_type,
+                                result.error_message,
+                                severity="confirmed",
+                                first_failure_at=health.first_failure_at,
+                                confirmed_down_at=now,
+                                classification=cycle.classification,
+                                shared_infra_event_id=(
+                                    health.shared_infra_event_ids[0]
+                                    if health.shared_infra_event_ids
+                                    else None
+                                ),
+                            )
+                        except TypeError:
+                            try:
+                                health.active_incident_id = self.storage.open_incident(
+                                    endpoint.id,
+                                    health.first_failure_at or now,
+                                    result.error_type,
+                                    result.error_message,
+                                )
+                                self.storage.update_incident(
+                                    health.active_incident_id,
+                                    confirmed_down_at=now,
+                                    failure_count=health.consecutive_failures,
+                                )
+                            except Exception as error:  # noqa: BLE001
+                                logger.error("Failed to open incident: %s", error)
+                        except Exception as error:  # noqa: BLE001
+                            logger.error("Failed to open incident: %s", error)
+                    elif self.storage is not None and health.active_incident_id:
                         try:
                             self.storage.update_incident(
                                 health.active_incident_id,
+                                failure_count=health.consecutive_failures,
+                                failure_type=result.error_type,
+                                last_error=result.error_message,
                                 confirmed_down_at=now,
                             )
                         except Exception as error:  # noqa: BLE001
@@ -1222,20 +1699,32 @@ class HealthMonitorService:
                         timestamp=now,
                         message=(
                             f"{endpoint.name} is DOWN after "
-                            f"{health.consecutive_failures} failures: "
+                            f"{health.consecutive_failures} failed cycles: "
                             f"{result.error_message}"
                         ),
                         result=result,
                         incident_id=health.active_incident_id,
                         notifications_enabled=endpoint.notifications_enabled,
+                        should_notify=True,
+                        classification=cycle.classification,
                     )
                     logger.error(
-                        "OUTAGE: %s is DOWN (%s) after %s consecutive failures",
+                        "OUTAGE: %s is DOWN (%s) after %s consecutive failed cycles",
                         endpoint.name,
                         result.error_type or "error",
                         health.consecutive_failures,
                     )
                 else:
+                    if self.storage is not None and health.active_incident_id:
+                        try:
+                            self.storage.update_incident(
+                                health.active_incident_id,
+                                failure_count=health.consecutive_failures,
+                                failure_type=result.error_type,
+                                last_error=result.error_message,
+                            )
+                        except Exception as error:  # noqa: BLE001
+                            logger.error("Failed to update incident: %s", error)
                     logger.debug(
                         "Still DOWN %s (%s): %s",
                         endpoint.name,
@@ -1243,8 +1732,21 @@ class HealthMonitorService:
                         result.error_message,
                     )
             else:
+                health.total_transient_failures += 1
+                health.state = HealthState.DEGRADED
+                if self.storage is not None:
+                    try:
+                        self.storage.record_transient_failure(
+                            endpoint.id,
+                            now,
+                            result.error_type,
+                            result.error_message,
+                            classification=cycle.classification,
+                            consecutive_failures=health.consecutive_failures,
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        logger.debug("Transient failure persist skipped: %s", error)
                 if previous_state != HealthState.DEGRADED:
-                    health.state = HealthState.DEGRADED
                     event = HealthTransitionEvent(
                         endpoint_id=endpoint.id,
                         endpoint_name=endpoint.name,
@@ -1259,11 +1761,11 @@ class HealthMonitorService:
                             f"{result.error_message}"
                         ),
                         result=result,
-                        incident_id=health.active_incident_id,
+                        incident_id=None,
                         notifications_enabled=endpoint.notifications_enabled,
+                        should_notify=False,
+                        classification=cycle.classification,
                     )
-                else:
-                    health.state = HealthState.DEGRADED
                 logger.warning(
                     "Temporary failure for %s (%s/%s): %s",
                     endpoint.name,
@@ -1272,24 +1774,95 @@ class HealthMonitorService:
                     result.error_message,
                 )
 
-        if self.storage is not None:
-            try:
-                self.storage.save_endpoint_health(health)
-            except Exception as error:  # noqa: BLE001
-                logger.error("Failed to persist endpoint health: %s", error)
-
-        if event is not None and self.transition_callback is not None:
-            try:
-                self.transition_callback(event)
-            except Exception as error:  # noqa: BLE001
-                logger.error("Health transition callback failed: %s", error)
-
+        self._persist_health(health)
+        self._emit(event)
         return event
 
+    def _recover_from_down(
+        self,
+        endpoint: Endpoint,
+        health: EndpointHealth,
+        previous_state: HealthState,
+        result: HealthCheckResult,
+        now: datetime,
+    ) -> HealthTransitionEvent:
+        duration = health.outage_duration_seconds(at=now)
+        incident_id = health.active_incident_id
+        notify = bool(
+            endpoint.notifications_enabled and health.outage_notification_delivered
+        )
+        if self.storage is not None and incident_id is not None:
+            try:
+                self.storage.close_incident(
+                    incident_id, now, close_reason="recovered"
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error("Failed to close recovered incident: %s", error)
+        health.state = HealthState.HEALTHY
+        health.recovered_at = now
+        health.outage_started_at = None
+        health.first_failure_at = None
+        health.confirmed_down_at = None
+        health.active_incident_id = None
+        delivered = health.outage_notification_delivered
+        health.outage_notification_delivered = False
+        event = HealthTransitionEvent(
+            endpoint_id=endpoint.id,
+            endpoint_name=endpoint.name,
+            event_type=TransitionType.RECOVERED,
+            previous_state=previous_state,
+            new_state=health.state,
+            timestamp=now,
+            message=(
+                f"{endpoint.name} recovered"
+                + (f" after {duration:.0f}s" if duration is not None else "")
+            ),
+            outage_duration_seconds=duration,
+            result=result,
+            incident_id=incident_id,
+            notifications_enabled=endpoint.notifications_enabled,
+            should_notify=notify,
+            classification=result.classification,
+        )
+        if notify:
+            logger.info(
+                "RECOVERY: %s is healthy again%s",
+                endpoint.name,
+                f" (outage {duration:.0f}s)" if duration is not None else "",
+            )
+        else:
+            logger.info(
+                "RECOVERY (no email; outage notify delivered=%s): %s",
+                delivered,
+                endpoint.name,
+            )
+        return event
+
+    def _persist_health(self, health: EndpointHealth) -> None:
+        if self.storage is None:
+            return
+        try:
+            self.storage.save_endpoint_health(health)
+        except Exception as error:  # noqa: BLE001
+            logger.error("Failed to persist endpoint health: %s", error)
+
+    def _emit(self, event: Optional[HealthTransitionEvent]) -> None:
+        if event is None or self.transition_callback is None:
+            return
+        try:
+            self.transition_callback(event)
+        except Exception as error:  # noqa: BLE001
+            logger.error("Health transition callback failed: %s", error)
+
+    def mark_outage_notification_delivered(self, endpoint_id: str) -> None:
+        health = self._health.get(endpoint_id)
+        if health is None:
+            return
+        health.outage_notification_delivered = True
+        self._persist_health(health)
+
     def run_check(self, endpoint_id: str) -> Optional[HealthCheckResult]:
-        endpoint = self._endpoints.get(endpoint_id)
-        if endpoint is None or not endpoint.enabled:
+        cycle = self.run_check_cycle(endpoint_id)
+        if cycle is None:
             return None
-        result = self.check_endpoint(endpoint)
-        self.apply_result(endpoint, result)
-        return result
+        return cycle.as_health_check_result()

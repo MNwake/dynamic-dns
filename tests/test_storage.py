@@ -100,8 +100,12 @@ class StorageTests(unittest.TestCase):
             error_type="http_5xx",
             error_message="boom",
         )
-        service.apply_result(endpoint, fail)
+        # Confirmed outage requires failure_threshold cycles (default 3)
+        for _ in range(3):
+            service.apply_result(endpoint, fail)
+        self.assertEqual(service.get_health("site").state, HealthState.DOWN)
         incident_id = service.get_health("site").active_incident_id
+        self.assertIsNotNone(incident_id)
         self.storage.close()
 
         storage2 = SQLiteStorage(self.db_path)
@@ -109,7 +113,7 @@ class StorageTests(unittest.TestCase):
         service2.load_config()
         health = service2.get_health("site")
         self.assertEqual(health.active_incident_id, incident_id)
-        self.assertEqual(health.state, HealthState.DEGRADED)
+        self.assertEqual(health.state, HealthState.DOWN)
         storage2.close()
         self.storage = SQLiteStorage(self.db_path)
 

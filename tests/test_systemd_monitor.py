@@ -80,11 +80,13 @@ class SystemdMonitorTests(unittest.TestCase):
             storage=self.storage,
             event_callback=self.events.append,
             systemctl_runner=runner,
+            default_failure_threshold=2,
+            startup_grace_seconds=0,
         )
         self.service.set_units(
             [
-                SystemdUnitConfig(unit="nginx.service"),
-                SystemdUnitConfig(unit="postfix@-.service"),
+                SystemdUnitConfig(unit="nginx.service", failure_threshold=2),
+                SystemdUnitConfig(unit="postfix@-.service", failure_threshold=2),
             ]
         )
 
@@ -98,6 +100,9 @@ class SystemdMonitorTests(unittest.TestCase):
             "LoadState=loaded\nActiveState=failed\nSubState=failed\n"
             "Result=failed\nUnitFileState=enabled\n"
         )
+        # Threshold 2: first unhealthy cycle is degraded (no fail event)
+        first = self.service.check_all()
+        self.assertEqual([e for e in first if e.event_type == "fail"], [])
         events = self.service.check_all()
         fail_events = [event for event in events if event.event_type == "fail"]
         self.assertEqual(len(fail_events), 1)
@@ -117,7 +122,10 @@ class SystemdMonitorTests(unittest.TestCase):
         self.assertEqual(recover[0].incident_id, incident_id)
 
         del self.outputs["nginx.service"]
-        missing = self.service.check_unit(SystemdUnitConfig(unit="nginx.service"))
+        # Missing also needs threshold=2
+        unit = SystemdUnitConfig(unit="nginx.service", failure_threshold=2)
+        self.assertIsNone(self.service.check_unit(unit))
+        missing = self.service.check_unit(unit)
         self.assertEqual(missing.event_type, "fail")
         self.assertEqual(missing.classification, "missing")
 

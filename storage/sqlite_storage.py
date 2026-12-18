@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _utc_now() -> datetime:
@@ -451,6 +451,89 @@ class SQLiteStorage:
             self._ensure_column(
                 cur, "systemd_service_state", "retired_at", "TEXT"
             )
+            # Reliability v5 columns
+            for table_col in (
+                ("endpoint_health", "total_cycles", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_cycle_successes", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_cycle_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_transient_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_retries", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "first_failure_at", "TEXT"),
+                ("endpoint_health", "confirmed_down_at", "TEXT"),
+                ("endpoint_health", "last_cycle_json", "TEXT"),
+                ("endpoint_health", "dns_diagnostic_json", "TEXT"),
+                ("endpoint_health", "outage_notification_delivered", "INTEGER NOT NULL DEFAULT 0"),
+                ("health_checks", "cycle_id", "TEXT"),
+                ("health_checks", "attempt_number", "INTEGER"),
+                ("health_checks", "is_cycle_result", "INTEGER NOT NULL DEFAULT 0"),
+                ("health_checks", "classification", "TEXT"),
+                ("health_checks", "monitoring_side_failure", "INTEGER NOT NULL DEFAULT 0"),
+                ("incidents", "severity", "TEXT NOT NULL DEFAULT 'confirmed'"),
+                ("incidents", "first_failure_at", "TEXT"),
+                ("incidents", "classification", "TEXT"),
+                ("incidents", "shared_infra_event_id", "INTEGER"),
+                ("incidents", "outage_notification_delivered", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                self._ensure_column(cur, table_col[0], table_col[1], table_col[2])
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS transient_failures (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    endpoint_id TEXT NOT NULL,
+                    failed_at TEXT NOT NULL,
+                    error_type TEXT,
+                    error_message TEXT,
+                    classification TEXT,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY(endpoint_id) REFERENCES endpoints(id)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_transient_failures_endpoint_time
+                ON transient_failures(endpoint_id, failed_at)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS shared_infra_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    window_seconds INTEGER,
+                    endpoint_ids_json TEXT NOT NULL,
+                    related_services_json TEXT NOT NULL DEFAULT '[]',
+                    classification TEXT,
+                    summary TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS repair_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    dry_run INTEGER NOT NULL,
+                    details_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notification_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             cur.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
                 ("version", str(SCHEMA_VERSION)),
@@ -479,7 +562,14 @@ class SQLiteStorage:
             "expected_content": getattr(endpoint, "expected_content", None),
             "follow_redirects": endpoint.follow_redirects,
             "failure_threshold": endpoint.failure_threshold,
-            "recovery_threshold": getattr(endpoint, "recovery_threshold", 1),
+            "recovery_threshold": getattr(endpoint, "recovery_threshold", 2),
+            "retry_count": getattr(endpoint, "retry_count", 2),
+            "retry_delays_seconds": list(
+                getattr(endpoint, "retry_delays_seconds", (5, 15))
+            ),
+            "related_services": list(
+                getattr(endpoint, "related_services", ())
+            ),
             "max_response_time_ms": getattr(
                 endpoint, "max_response_time_ms", None
             ),
@@ -606,6 +696,11 @@ class SQLiteStorage:
             if health.last_check is not None
             else None
         )
+        last_cycle = None
+        if getattr(health, "last_cycle", None) is not None:
+            last_cycle = json.dumps(health.last_cycle.to_dict())
+        dns_diag = getattr(health, "dns_diagnostic", None)
+        dns_diag_json = json.dumps(dns_diag) if dns_diag is not None else None
         with self._cursor() as cur:
             cur.execute(
                 """
@@ -615,8 +710,13 @@ class SQLiteStorage:
                     avg_response_time_ms, min_response_time_ms, max_response_time_ms,
                     response_time_sum_ms, last_check_json, last_success_at,
                     last_failure_at, outage_started_at, recovered_at,
-                    active_incident_id, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    active_incident_id, updated_at,
+                    total_cycles, total_cycle_successes, total_cycle_failures,
+                    total_transient_failures, total_retries,
+                    first_failure_at, confirmed_down_at, last_cycle_json,
+                    dns_diagnostic_json, outage_notification_delivered
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(endpoint_id) DO UPDATE SET
                     state=excluded.state,
                     consecutive_failures=excluded.consecutive_failures,
@@ -634,7 +734,17 @@ class SQLiteStorage:
                     outage_started_at=excluded.outage_started_at,
                     recovered_at=excluded.recovered_at,
                     active_incident_id=excluded.active_incident_id,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    total_cycles=excluded.total_cycles,
+                    total_cycle_successes=excluded.total_cycle_successes,
+                    total_cycle_failures=excluded.total_cycle_failures,
+                    total_transient_failures=excluded.total_transient_failures,
+                    total_retries=excluded.total_retries,
+                    first_failure_at=excluded.first_failure_at,
+                    confirmed_down_at=excluded.confirmed_down_at,
+                    last_cycle_json=excluded.last_cycle_json,
+                    dns_diagnostic_json=excluded.dns_diagnostic_json,
+                    outage_notification_delivered=excluded.outage_notification_delivered
                 """,
                 (
                     health.endpoint_id,
@@ -655,6 +765,16 @@ class SQLiteStorage:
                     _iso(health.recovered_at),
                     getattr(health, "active_incident_id", None),
                     now,
+                    int(getattr(health, "total_cycles", 0) or 0),
+                    int(getattr(health, "total_cycle_successes", 0) or 0),
+                    int(getattr(health, "total_cycle_failures", 0) or 0),
+                    int(getattr(health, "total_transient_failures", 0) or 0),
+                    int(getattr(health, "total_retries", 0) or 0),
+                    _iso(getattr(health, "first_failure_at", None)),
+                    _iso(getattr(health, "confirmed_down_at", None)),
+                    last_cycle,
+                    dns_diag_json,
+                    1 if getattr(health, "outage_notification_delivered", False) else 0,
                 ),
             )
 
@@ -849,14 +969,22 @@ class SQLiteStorage:
         error_type: Optional[str],
         error_message: Optional[str],
         checked_at: datetime,
+        *,
+        cycle_id: Optional[str] = None,
+        attempt_number: Optional[int] = None,
+        is_cycle_result: bool = False,
+        classification: Optional[str] = None,
+        monitoring_side_failure: bool = False,
     ) -> int:
         with self._cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO health_checks(
                     endpoint_id, success, status_code, response_time_ms,
-                    error_type, error_message, checked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    error_type, error_message, checked_at,
+                    cycle_id, attempt_number, is_cycle_result,
+                    classification, monitoring_side_failure
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     endpoint_id,
@@ -866,6 +994,11 @@ class SQLiteStorage:
                     error_type,
                     error_message,
                     _iso(checked_at),
+                    cycle_id,
+                    attempt_number,
+                    1 if is_cycle_result else 0,
+                    classification,
+                    1 if monitoring_side_failure else 0,
                 ),
             )
             return int(cur.lastrowid)
@@ -905,6 +1038,12 @@ class SQLiteStorage:
         started_at: datetime,
         failure_type: Optional[str],
         error_message: Optional[str],
+        *,
+        severity: str = "confirmed",
+        first_failure_at: Optional[datetime] = None,
+        confirmed_down_at: Optional[datetime] = None,
+        classification: Optional[str] = None,
+        shared_infra_event_id: Optional[int] = None,
     ) -> int:
         with self._cursor() as cur:
             cur.execute(
@@ -922,8 +1061,10 @@ class SQLiteStorage:
                 """
                 INSERT INTO incidents(
                     endpoint_id, status, started_at, failure_type,
-                    failure_count, first_error, last_error
-                ) VALUES (?, 'active', ?, ?, 1, ?, ?)
+                    failure_count, first_error, last_error,
+                    severity, first_failure_at, confirmed_down_at,
+                    classification, shared_infra_event_id
+                ) VALUES (?, 'active', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     endpoint_id,
@@ -931,6 +1072,11 @@ class SQLiteStorage:
                     failure_type,
                     error_message,
                     error_message,
+                    severity,
+                    _iso(first_failure_at or started_at),
+                    _iso(confirmed_down_at),
+                    classification,
+                    shared_infra_event_id,
                 ),
             )
             return int(cur.lastrowid)
@@ -2043,3 +2189,199 @@ class SQLiteStorage:
                 (_iso(cutoff),),
             )
             return deleted + cur.rowcount
+
+    # ----- reliability: transients, shared infra, repair -----
+
+    def record_transient_failure(
+        self,
+        endpoint_id: str,
+        failed_at: datetime,
+        error_type: Optional[str],
+        error_message: Optional[str],
+        *,
+        classification: Optional[str] = None,
+        consecutive_failures: int = 1,
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO transient_failures(
+                    endpoint_id, failed_at, error_type, error_message,
+                    classification, consecutive_failures
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    endpoint_id,
+                    _iso(failed_at),
+                    error_type,
+                    error_message,
+                    classification,
+                    consecutive_failures,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def open_shared_infra_event(
+        self,
+        *,
+        event_type: str,
+        started_at: datetime,
+        endpoint_ids: list[str],
+        related_services: list[str],
+        classification: Optional[str],
+        summary: str,
+        payload: Optional[dict[str, Any]] = None,
+        window_seconds: Optional[int] = None,
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO shared_infra_events(
+                    event_type, status, started_at, ended_at, window_seconds,
+                    endpoint_ids_json, related_services_json, classification,
+                    summary, payload_json, created_at
+                ) VALUES (?, 'active', ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_type,
+                    _iso(started_at),
+                    window_seconds,
+                    json.dumps(list(endpoint_ids)),
+                    json.dumps(list(related_services)),
+                    classification,
+                    summary,
+                    json.dumps(payload or {}),
+                    _iso(_utc_now()),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def update_shared_infra_event(
+        self,
+        event_id: int,
+        *,
+        endpoint_ids: Optional[list[str]] = None,
+        related_services: Optional[list[str]] = None,
+        summary: Optional[str] = None,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> None:
+        fields: list[str] = []
+        values: list[Any] = []
+        if endpoint_ids is not None:
+            fields.append("endpoint_ids_json = ?")
+            values.append(json.dumps(list(endpoint_ids)))
+        if related_services is not None:
+            fields.append("related_services_json = ?")
+            values.append(json.dumps(list(related_services)))
+        if summary is not None:
+            fields.append("summary = ?")
+            values.append(summary)
+        if payload is not None:
+            fields.append("payload_json = ?")
+            values.append(json.dumps(payload))
+        if not fields:
+            return
+        values.append(event_id)
+        with self._cursor() as cur:
+            cur.execute(
+                f"UPDATE shared_infra_events SET {', '.join(fields)} WHERE id = ?",
+                tuple(values),
+            )
+
+    def resolve_shared_infra_event(
+        self, event_id: int, *, ended_at: Optional[datetime] = None
+    ) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE shared_infra_events
+                SET status = 'resolved', ended_at = ?
+                WHERE id = ?
+                """,
+                (_iso(ended_at or _utc_now()), event_id),
+            )
+
+    def list_shared_infra_events(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        active_only: bool = False,
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            if active_only:
+                cur.execute(
+                    """
+                    SELECT * FROM shared_infra_events
+                    WHERE status = 'active'
+                    ORDER BY started_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM shared_infra_events
+                    ORDER BY started_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                )
+            return list(cur.fetchall())
+
+    def mark_incident_outage_notified(self, incident_id: int) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE incidents
+                SET outage_notification_delivered = 1
+                WHERE id = ?
+                """,
+                (incident_id,),
+            )
+
+    def set_notification_state(self, key: str, value: Any) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO notification_state(key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json=excluded.value_json,
+                    updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(value), _iso(_utc_now())),
+            )
+
+    def get_notification_state(self, key: str) -> Any:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT value_json FROM notification_state WHERE key = ?",
+                (key,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            try:
+                return json.loads(row["value_json"])
+            except (TypeError, json.JSONDecodeError):
+                return None
+
+    def record_repair_audit(
+        self, action: str, *, dry_run: bool, details: dict[str, Any]
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO repair_audit(action, dry_run, details_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    action,
+                    1 if dry_run else 0,
+                    json.dumps(details),
+                    _iso(_utc_now()),
+                ),
+            )
+            return int(cur.lastrowid)

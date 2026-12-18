@@ -242,6 +242,8 @@ class Application:
             return
 
         self.health_monitor = service
+        if self.notification_service is not None:
+            self.notification_service.health_monitor_ref = service
         self._health_executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="health-check",
@@ -292,6 +294,10 @@ class Application:
             event_callback=self._on_systemd_event,
             default_failure_threshold=self.settings.systemd_failure_threshold,
             discover_running=True,
+            startup_grace_seconds=float(
+                getattr(self.settings, "systemd_startup_grace_seconds", 60)
+            ),
+            started_at_mono=self._started_at_mono,
         )
         if self.health_monitor is not None:
             self.systemd_monitor.set_units(self.health_monitor.systemd_services)
@@ -346,7 +352,16 @@ class Application:
         if not _env_bool("SOFTWARE_MONITOR_ENABLED", True):
             logger.info("Software monitoring disabled")
             return
-        self.software_monitor = SoftwareMonitorService(enabled=True)
+        sw = getattr(self.settings, "software", None)
+        self.software_monitor = SoftwareMonitorService(
+            enabled=True,
+            command_timeout=float(
+                getattr(sw, "command_timeout_seconds", 60.0) if sw else 60.0
+            ),
+            stale_after_seconds=float(
+                getattr(sw, "stale_after_seconds", 172800.0) if sw else 172800.0
+            ),
+        )
 
     def _init_backup_monitor(self) -> None:
         if not _env_bool("BACKUP_MONITOR_ENABLED", True):

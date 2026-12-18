@@ -67,6 +67,9 @@ def endpoint_summary(endpoint_row: Any, health_row: Any = None) -> dict[str, Any
         "expected_status_codes": config.get("expected_status_codes"),
         "failure_threshold": config.get("failure_threshold"),
         "recovery_threshold": config.get("recovery_threshold"),
+        "retry_count": config.get("retry_count"),
+        "retry_delays_seconds": config.get("retry_delays_seconds"),
+        "related_services": config.get("related_services"),
         "max_response_time_ms": config.get("max_response_time_ms"),
         "monitor_ssl": config.get("monitor_ssl"),
         "notifications_enabled": config.get("notifications_enabled"),
@@ -87,6 +90,15 @@ def endpoint_summary(endpoint_row: Any, health_row: Any = None) -> dict[str, Any
     if health_row is not None:
         health = row_to_dict(health_row)
         last_check = parse_json_field(health.pop("last_check_json", None))
+        last_cycle = parse_json_field(health.get("last_cycle_json"))
+        dns_diagnostic = parse_json_field(health.get("dns_diagnostic_json"))
+        if last_cycle and dns_diagnostic is None:
+            dns_diagnostic = last_cycle.get("dns_diagnostic")
+        total_cycles = health.get("total_cycles") or 0
+        cycle_ok = health.get("total_cycle_successes") or 0
+        verified = None
+        if total_cycles:
+            verified = round((cycle_ok / total_cycles) * 100.0, 3)
         result["health"] = {
             "state": health.get("state"),
             "consecutive_failures": health.get("consecutive_failures"),
@@ -94,15 +106,29 @@ def endpoint_summary(endpoint_row: Any, health_row: Any = None) -> dict[str, Any
             "total_checks": health.get("total_checks"),
             "total_successes": health.get("total_successes"),
             "total_failures": health.get("total_failures"),
+            "total_cycles": total_cycles,
+            "total_cycle_successes": cycle_ok,
+            "total_cycle_failures": health.get("total_cycle_failures") or 0,
+            "total_transient_failures": health.get("total_transient_failures") or 0,
+            "total_retries": health.get("total_retries") or 0,
+            "verified_availability_pct": verified,
             "avg_response_time_ms": health.get("avg_response_time_ms"),
             "min_response_time_ms": health.get("min_response_time_ms"),
             "max_response_time_ms": health.get("max_response_time_ms"),
             "last_check": last_check,
+            "last_cycle": last_cycle,
             "last_success_at": health.get("last_success_at"),
             "last_failure_at": health.get("last_failure_at"),
+            "first_failure_at": health.get("first_failure_at"),
+            "confirmed_down_at": health.get("confirmed_down_at"),
             "outage_started_at": health.get("outage_started_at"),
             "recovered_at": health.get("recovered_at"),
             "active_incident_id": health.get("active_incident_id"),
+            "dns_diagnostic": dns_diagnostic,
+            "shared_infra_event_ids": [],
+            "outage_notification_delivered": bool(
+                health.get("outage_notification_delivered")
+            ),
             "updated_at": health.get("updated_at"),
         }
     return result
@@ -110,20 +136,47 @@ def endpoint_summary(endpoint_row: Any, health_row: Any = None) -> dict[str, Any
 
 def incident_dict(row: Any) -> dict[str, Any]:
     data = row_to_dict(row)
+    confirmed = data.get("confirmed_down_at")
+    severity = data.get("severity") or ("confirmed" if confirmed else "transient")
     return {
         "id": data.get("id"),
         "endpoint_id": data.get("endpoint_id"),
         "status": data.get("status"),
+        "severity": severity,
         "started_at": data.get("started_at"),
+        "first_failure_at": data.get("first_failure_at") or data.get("started_at"),
         "ended_at": data.get("ended_at"),
-        "confirmed_down_at": data.get("confirmed_down_at"),
+        "confirmed_down_at": confirmed,
         "failure_type": data.get("failure_type"),
+        "classification": data.get("classification"),
         "failure_count": data.get("failure_count"),
         "first_error": data.get("first_error"),
         "last_error": data.get("last_error"),
         "monitoring_gap_seconds": data.get("monitoring_gap_seconds"),
         "close_reason": data.get("close_reason"),
+        "outage_notification_delivered": bool(
+            data.get("outage_notification_delivered")
+        ),
+        "shared_infra_event_id": data.get("shared_infra_event_id"),
+        "is_downtime": bool(confirmed) or severity == "confirmed",
         "kind": "endpoint",
+    }
+
+
+def shared_infra_event_dict(row: Any) -> dict[str, Any]:
+    data = row_to_dict(row)
+    return {
+        "id": data.get("id"),
+        "event_type": data.get("event_type"),
+        "status": data.get("status"),
+        "started_at": data.get("started_at"),
+        "ended_at": data.get("ended_at"),
+        "window_seconds": data.get("window_seconds"),
+        "endpoint_ids": parse_json_field(data.get("endpoint_ids_json"), []),
+        "related_services": parse_json_field(data.get("related_services_json"), []),
+        "classification": data.get("classification"),
+        "summary": data.get("summary"),
+        "payload": parse_json_field(data.get("payload_json"), {}),
     }
 
 
@@ -231,6 +284,15 @@ def health_check_dict(row: Any) -> dict[str, Any]:
         "error_type": data.get("error_type"),
         "error_message": data.get("error_message"),
         "checked_at": data.get("checked_at"),
+        "cycle_id": data.get("cycle_id"),
+        "attempt_number": data.get("attempt_number"),
+        "is_cycle_result": bool(data.get("is_cycle_result"))
+        if data.get("is_cycle_result") is not None
+        else None,
+        "classification": data.get("classification"),
+        "monitoring_side_failure": bool(data.get("monitoring_side_failure"))
+        if data.get("monitoring_side_failure") is not None
+        else False,
     }
 
 
