@@ -40,7 +40,10 @@ def _endpoint(**overrides) -> Endpoint:
         "expected_content": None,
         "follow_redirects": True,
         "failure_threshold": 3,
-        "recovery_threshold": 1,
+        "recovery_threshold": 2,
+        "retry_count": 0,
+        "retry_delays_seconds": (),
+        "related_services": (),
         "max_response_time_ms": None,
         "monitor_ssl": True,
         "notifications_enabled": True,
@@ -274,29 +277,31 @@ class ThresholdIncidentTests(unittest.TestCase):
             error_message=None,
         )
 
-    def test_incident_starts_on_first_failure_and_no_duplicate(self):
+    def test_no_incident_until_threshold(self):
         self.service.apply_result(self.endpoint, self._fail())
         health = self.service.get_health("site")
-        self.assertIsNotNone(health.active_incident_id)
-        first_id = health.active_incident_id
+        self.assertIsNone(health.active_incident_id)
         self.assertEqual(health.state, HealthState.DEGRADED)
         self.service.apply_result(self.endpoint, self._fail())
-        self.assertEqual(self.service.get_health("site").active_incident_id, first_id)
+        self.assertIsNone(self.service.get_health("site").active_incident_id)
         active = self.storage.get_active_incidents()
-        self.assertEqual(len(active), 1)
+        self.assertEqual(len(active), 0)
 
     def test_threshold_outage_recovery_and_disable_not_recovery(self):
         for _ in range(3):
             self.service.apply_result(self.endpoint, self._fail())
         self.assertEqual(self.service.get_health("site").state, HealthState.DOWN)
+        self.assertIsNotNone(self.service.get_health("site").active_incident_id)
         down_events = [
             event for event in self.events if event.event_type == TransitionType.DOWN
         ]
         self.assertEqual(len(down_events), 1)
+        self.assertTrue(down_events[0].should_notify)
 
         # recovery_threshold=2
         self.service.apply_result(self.endpoint, self._ok())
         self.assertEqual(self.service.get_health("site").state, HealthState.DOWN)
+        # Without delivered outage notify, recovery event should_notify=False
         self.service.apply_result(self.endpoint, self._ok())
         self.assertEqual(self.service.get_health("site").state, HealthState.HEALTHY)
         recovered = [
@@ -305,13 +310,14 @@ class ThresholdIncidentTests(unittest.TestCase):
             if event.event_type == TransitionType.RECOVERED
         ]
         self.assertEqual(len(recovered), 1)
+        self.assertFalse(recovered[0].should_notify)
 
         # reopen then disable — must not emit recovery
         before = len(recovered)
         for _ in range(3):
             self.service.apply_result(self.endpoint, self._fail())
         payload = {
-            "defaults": {"failure_threshold": 3},
+            "defaults": {"failure_threshold": 3, "recovery_threshold": 2},
             "endpoints": [
                 {
                     "id": "site",
@@ -336,6 +342,21 @@ class ThresholdIncidentTests(unittest.TestCase):
             self.storage.get_active_incident("site"),
             None,
         )
+
+    def test_degraded_to_healthy_is_not_recovery_event(self):
+        self.service.apply_result(self.endpoint, self._fail())
+        self.assertEqual(self.service.get_health("site").state, HealthState.DEGRADED)
+        self.service.apply_result(self.endpoint, self._ok())
+        self.assertEqual(self.service.get_health("site").state, HealthState.DEGRADED)
+        self.service.apply_result(self.endpoint, self._ok())
+        self.assertEqual(self.service.get_health("site").state, HealthState.HEALTHY)
+        recovered = [
+            event
+            for event in self.events
+            if event.event_type == TransitionType.RECOVERED
+        ]
+        self.assertEqual(len(recovered), 0)
+        self.assertEqual(len(self.storage.get_active_incidents()), 0)
 
 
 class HotReloadTests(unittest.TestCase):

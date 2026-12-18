@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 
 def _utc_now() -> datetime:
@@ -101,7 +101,8 @@ class SQLiteStorage:
                     type TEXT NOT NULL,
                     enabled INTEGER NOT NULL,
                     config_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    retired_at TEXT
                 )
                 """
             )
@@ -193,6 +194,7 @@ class SQLiteStorage:
                     last_error TEXT,
                     warned_thresholds_json TEXT NOT NULL DEFAULT '[]',
                     previous_fingerprint TEXT,
+                    retired_at TEXT,
                     PRIMARY KEY(host, port)
                 )
                 """
@@ -266,7 +268,8 @@ class SQLiteStorage:
                     consecutive_unhealthy INTEGER NOT NULL DEFAULT 0,
                     active_incident_id INTEGER,
                     last_checked_at TEXT,
-                    failure_started_at TEXT
+                    failure_started_at TEXT,
+                    retired_at TEXT
                 )
                 """
             )
@@ -443,6 +446,94 @@ class SQLiteStorage:
             self._ensure_column(
                 cur, "systemd_service_state", "active_incident_id", "INTEGER"
             )
+            self._ensure_column(cur, "endpoints", "retired_at", "TEXT")
+            self._ensure_column(cur, "ssl_certificates", "retired_at", "TEXT")
+            self._ensure_column(
+                cur, "systemd_service_state", "retired_at", "TEXT"
+            )
+            # Reliability v5 columns
+            for table_col in (
+                ("endpoint_health", "total_cycles", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_cycle_successes", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_cycle_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_transient_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "total_retries", "INTEGER NOT NULL DEFAULT 0"),
+                ("endpoint_health", "first_failure_at", "TEXT"),
+                ("endpoint_health", "confirmed_down_at", "TEXT"),
+                ("endpoint_health", "last_cycle_json", "TEXT"),
+                ("endpoint_health", "dns_diagnostic_json", "TEXT"),
+                ("endpoint_health", "outage_notification_delivered", "INTEGER NOT NULL DEFAULT 0"),
+                ("health_checks", "cycle_id", "TEXT"),
+                ("health_checks", "attempt_number", "INTEGER"),
+                ("health_checks", "is_cycle_result", "INTEGER NOT NULL DEFAULT 0"),
+                ("health_checks", "classification", "TEXT"),
+                ("health_checks", "monitoring_side_failure", "INTEGER NOT NULL DEFAULT 0"),
+                ("incidents", "severity", "TEXT NOT NULL DEFAULT 'confirmed'"),
+                ("incidents", "first_failure_at", "TEXT"),
+                ("incidents", "classification", "TEXT"),
+                ("incidents", "shared_infra_event_id", "INTEGER"),
+                ("incidents", "outage_notification_delivered", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                self._ensure_column(cur, table_col[0], table_col[1], table_col[2])
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS transient_failures (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    endpoint_id TEXT NOT NULL,
+                    failed_at TEXT NOT NULL,
+                    error_type TEXT,
+                    error_message TEXT,
+                    classification TEXT,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY(endpoint_id) REFERENCES endpoints(id)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_transient_failures_endpoint_time
+                ON transient_failures(endpoint_id, failed_at)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS shared_infra_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    window_seconds INTEGER,
+                    endpoint_ids_json TEXT NOT NULL,
+                    related_services_json TEXT NOT NULL DEFAULT '[]',
+                    classification TEXT,
+                    summary TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS repair_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    dry_run INTEGER NOT NULL,
+                    details_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notification_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             cur.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
                 ("version", str(SCHEMA_VERSION)),
@@ -471,7 +562,14 @@ class SQLiteStorage:
             "expected_content": getattr(endpoint, "expected_content", None),
             "follow_redirects": endpoint.follow_redirects,
             "failure_threshold": endpoint.failure_threshold,
-            "recovery_threshold": getattr(endpoint, "recovery_threshold", 1),
+            "recovery_threshold": getattr(endpoint, "recovery_threshold", 2),
+            "retry_count": getattr(endpoint, "retry_count", 2),
+            "retry_delays_seconds": list(
+                getattr(endpoint, "retry_delays_seconds", (5, 15))
+            ),
+            "related_services": list(
+                getattr(endpoint, "related_services", ())
+            ),
             "max_response_time_ms": getattr(
                 endpoint, "max_response_time_ms", None
             ),
@@ -483,15 +581,18 @@ class SQLiteStorage:
         with self._cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO endpoints(id, name, url, type, enabled, config_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO endpoints(
+                    id, name, url, type, enabled, config_json, updated_at, retired_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     url=excluded.url,
                     type=excluded.type,
                     enabled=excluded.enabled,
                     config_json=excluded.config_json,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    retired_at=NULL
                 """,
                 (
                     endpoint.id,
@@ -504,10 +605,89 @@ class SQLiteStorage:
                 ),
             )
 
-    def delete_endpoint(self, endpoint_id: str) -> None:
+    def retire_endpoint(self, endpoint_id: str, *, retired_at: Optional[datetime] = None) -> bool:
+        """Soft-retire an endpoint. Preserves health_checks / incidents / aggregates."""
+
+        stamp = _iso(retired_at or _utc_now())
         with self._cursor() as cur:
-            cur.execute("DELETE FROM endpoint_health WHERE endpoint_id = ?", (endpoint_id,))
-            cur.execute("DELETE FROM endpoints WHERE id = ?", (endpoint_id,))
+            cur.execute(
+                """
+                UPDATE endpoints
+                SET retired_at = ?, updated_at = ?
+                WHERE id = ? AND retired_at IS NULL
+                """,
+                (stamp, stamp, endpoint_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_endpoint(self, endpoint_id: str) -> None:
+        """Deprecated hard-delete path; prefer retire_endpoint / reconcile_endpoints."""
+
+        self.retire_endpoint(endpoint_id)
+
+    def reconcile_endpoints(
+        self, configured_ids: set[str] | list[str] | tuple[str, ...]
+    ) -> dict[str, int]:
+        """Retire endpoints missing from config; reactivate rows present in config.
+
+        Transactional and idempotent. Does not delete historical check/incident rows.
+        Newly retired endpoints have active incidents closed with reason ``removed``.
+        """
+
+        active = {str(item) for item in configured_ids}
+        now = _iso(_utc_now())
+        retired = 0
+        reactivated = 0
+        with self._cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute("SELECT id, retired_at FROM endpoints")
+                rows = list(cur.fetchall())
+                for row in rows:
+                    endpoint_id = row["id"]
+                    if endpoint_id in active:
+                        if row["retired_at"] is not None:
+                            cur.execute(
+                                """
+                                UPDATE endpoints
+                                SET retired_at = NULL, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (now, endpoint_id),
+                            )
+                            reactivated += cur.rowcount
+                    elif row["retired_at"] is None:
+                        cur.execute(
+                            """
+                            UPDATE endpoints
+                            SET retired_at = ?, updated_at = ?
+                            WHERE id = ? AND retired_at IS NULL
+                            """,
+                            (now, now, endpoint_id),
+                        )
+                        if cur.rowcount:
+                            retired += cur.rowcount
+                            cur.execute(
+                                """
+                                UPDATE incidents
+                                SET status = ?, ended_at = ?, close_reason = ?
+                                WHERE endpoint_id = ? AND status = 'active'
+                                """,
+                                ("removed", now, "removed", endpoint_id),
+                            )
+                            cur.execute(
+                                """
+                                UPDATE endpoint_health
+                                SET active_incident_id = NULL, updated_at = ?
+                                WHERE endpoint_id = ?
+                                """,
+                                (now, endpoint_id),
+                            )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return {"retired": retired, "reactivated": reactivated}
 
     def save_endpoint_health(self, health: Any) -> None:
         now = _iso(_utc_now())
@@ -516,6 +696,11 @@ class SQLiteStorage:
             if health.last_check is not None
             else None
         )
+        last_cycle = None
+        if getattr(health, "last_cycle", None) is not None:
+            last_cycle = json.dumps(health.last_cycle.to_dict())
+        dns_diag = getattr(health, "dns_diagnostic", None)
+        dns_diag_json = json.dumps(dns_diag) if dns_diag is not None else None
         with self._cursor() as cur:
             cur.execute(
                 """
@@ -525,8 +710,13 @@ class SQLiteStorage:
                     avg_response_time_ms, min_response_time_ms, max_response_time_ms,
                     response_time_sum_ms, last_check_json, last_success_at,
                     last_failure_at, outage_started_at, recovered_at,
-                    active_incident_id, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    active_incident_id, updated_at,
+                    total_cycles, total_cycle_successes, total_cycle_failures,
+                    total_transient_failures, total_retries,
+                    first_failure_at, confirmed_down_at, last_cycle_json,
+                    dns_diagnostic_json, outage_notification_delivered
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(endpoint_id) DO UPDATE SET
                     state=excluded.state,
                     consecutive_failures=excluded.consecutive_failures,
@@ -544,7 +734,17 @@ class SQLiteStorage:
                     outage_started_at=excluded.outage_started_at,
                     recovered_at=excluded.recovered_at,
                     active_incident_id=excluded.active_incident_id,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    total_cycles=excluded.total_cycles,
+                    total_cycle_successes=excluded.total_cycle_successes,
+                    total_cycle_failures=excluded.total_cycle_failures,
+                    total_transient_failures=excluded.total_transient_failures,
+                    total_retries=excluded.total_retries,
+                    first_failure_at=excluded.first_failure_at,
+                    confirmed_down_at=excluded.confirmed_down_at,
+                    last_cycle_json=excluded.last_cycle_json,
+                    dns_diagnostic_json=excluded.dns_diagnostic_json,
+                    outage_notification_delivered=excluded.outage_notification_delivered
                 """,
                 (
                     health.endpoint_id,
@@ -565,6 +765,16 @@ class SQLiteStorage:
                     _iso(health.recovered_at),
                     getattr(health, "active_incident_id", None),
                     now,
+                    int(getattr(health, "total_cycles", 0) or 0),
+                    int(getattr(health, "total_cycle_successes", 0) or 0),
+                    int(getattr(health, "total_cycle_failures", 0) or 0),
+                    int(getattr(health, "total_transient_failures", 0) or 0),
+                    int(getattr(health, "total_retries", 0) or 0),
+                    _iso(getattr(health, "first_failure_at", None)),
+                    _iso(getattr(health, "confirmed_down_at", None)),
+                    last_cycle,
+                    dns_diag_json,
+                    1 if getattr(health, "outage_notification_delivered", False) else 0,
                 ),
             )
 
@@ -573,14 +783,34 @@ class SQLiteStorage:
             cur.execute("SELECT * FROM endpoint_health")
             return list(cur.fetchall())
 
-    def list_endpoints(self) -> list[sqlite3.Row]:
+    def list_endpoints(self, *, include_retired: bool = False) -> list[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute("SELECT * FROM endpoints ORDER BY name")
+            if include_retired:
+                cur.execute("SELECT * FROM endpoints ORDER BY name")
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM endpoints
+                    WHERE retired_at IS NULL
+                    ORDER BY name
+                    """
+                )
             return list(cur.fetchall())
 
-    def get_endpoint(self, endpoint_id: str) -> Optional[sqlite3.Row]:
+    def get_endpoint(
+        self, endpoint_id: str, *, include_retired: bool = True
+    ) -> Optional[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute("SELECT * FROM endpoints WHERE id = ?", (endpoint_id,))
+            if include_retired:
+                cur.execute("SELECT * FROM endpoints WHERE id = ?", (endpoint_id,))
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM endpoints
+                    WHERE id = ? AND retired_at IS NULL
+                    """,
+                    (endpoint_id,),
+                )
             return cur.fetchone()
 
     def get_endpoint_health(self, endpoint_id: str) -> Optional[sqlite3.Row]:
@@ -739,14 +969,22 @@ class SQLiteStorage:
         error_type: Optional[str],
         error_message: Optional[str],
         checked_at: datetime,
+        *,
+        cycle_id: Optional[str] = None,
+        attempt_number: Optional[int] = None,
+        is_cycle_result: bool = False,
+        classification: Optional[str] = None,
+        monitoring_side_failure: bool = False,
     ) -> int:
         with self._cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO health_checks(
                     endpoint_id, success, status_code, response_time_ms,
-                    error_type, error_message, checked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    error_type, error_message, checked_at,
+                    cycle_id, attempt_number, is_cycle_result,
+                    classification, monitoring_side_failure
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     endpoint_id,
@@ -756,6 +994,11 @@ class SQLiteStorage:
                     error_type,
                     error_message,
                     _iso(checked_at),
+                    cycle_id,
+                    attempt_number,
+                    1 if is_cycle_result else 0,
+                    classification,
+                    1 if monitoring_side_failure else 0,
                 ),
             )
             return int(cur.lastrowid)
@@ -795,6 +1038,12 @@ class SQLiteStorage:
         started_at: datetime,
         failure_type: Optional[str],
         error_message: Optional[str],
+        *,
+        severity: str = "confirmed",
+        first_failure_at: Optional[datetime] = None,
+        confirmed_down_at: Optional[datetime] = None,
+        classification: Optional[str] = None,
+        shared_infra_event_id: Optional[int] = None,
     ) -> int:
         with self._cursor() as cur:
             cur.execute(
@@ -812,8 +1061,10 @@ class SQLiteStorage:
                 """
                 INSERT INTO incidents(
                     endpoint_id, status, started_at, failure_type,
-                    failure_count, first_error, last_error
-                ) VALUES (?, 'active', ?, ?, 1, ?, ?)
+                    failure_count, first_error, last_error,
+                    severity, first_failure_at, confirmed_down_at,
+                    classification, shared_infra_event_id
+                ) VALUES (?, 'active', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     endpoint_id,
@@ -821,6 +1072,11 @@ class SQLiteStorage:
                     failure_type,
                     error_message,
                     error_message,
+                    severity,
+                    _iso(first_failure_at or started_at),
+                    _iso(confirmed_down_at),
+                    classification,
+                    shared_infra_event_id,
                 ),
             )
             return int(cur.lastrowid)
@@ -892,7 +1148,13 @@ class SQLiteStorage:
     def get_active_incidents(self) -> list[sqlite3.Row]:
         with self._cursor() as cur:
             cur.execute(
-                "SELECT * FROM incidents WHERE status = 'active' ORDER BY started_at"
+                """
+                SELECT incidents.* FROM incidents
+                LEFT JOIN endpoints ON endpoints.id = incidents.endpoint_id
+                WHERE incidents.status = 'active'
+                  AND (endpoints.id IS NULL OR endpoints.retired_at IS NULL)
+                ORDER BY incidents.started_at
+                """
             )
             return list(cur.fetchall())
 
@@ -921,8 +1183,8 @@ class SQLiteStorage:
                     host, port, fingerprint_sha256, issuer, subject,
                     not_before, not_after, days_remaining, hostname_valid,
                     trust_valid, last_checked_at, last_error,
-                    warned_thresholds_json, previous_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    warned_thresholds_json, previous_fingerprint, retired_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(host, port) DO UPDATE SET
                     fingerprint_sha256=excluded.fingerprint_sha256,
                     issuer=excluded.issuer,
@@ -935,7 +1197,8 @@ class SQLiteStorage:
                     last_checked_at=excluded.last_checked_at,
                     last_error=excluded.last_error,
                     warned_thresholds_json=excluded.warned_thresholds_json,
-                    previous_fingerprint=excluded.previous_fingerprint
+                    previous_fingerprint=excluded.previous_fingerprint,
+                    retired_at=NULL
                 """,
                 (
                     record["host"],
@@ -971,10 +1234,67 @@ class SQLiteStorage:
             )
             return cur.fetchone()
 
-    def list_certificates(self) -> list[sqlite3.Row]:
+    def list_certificates(
+        self, *, include_retired: bool = False
+    ) -> list[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute("SELECT * FROM ssl_certificates ORDER BY host, port")
+            if include_retired:
+                cur.execute("SELECT * FROM ssl_certificates ORDER BY host, port")
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM ssl_certificates
+                    WHERE retired_at IS NULL
+                    ORDER BY host, port
+                    """
+                )
             return list(cur.fetchall())
+
+    def reconcile_certificates(
+        self,
+        configured: set[tuple[str, int]]
+        | list[tuple[str, int]]
+        | tuple[tuple[str, int], ...],
+    ) -> dict[str, int]:
+        """Retire certificates not in configured (host, port) set; reactivate matches."""
+
+        active = {(str(host), int(port)) for host, port in configured}
+        now = _iso(_utc_now())
+        retired = 0
+        reactivated = 0
+        with self._cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute("SELECT host, port, retired_at FROM ssl_certificates")
+                rows = list(cur.fetchall())
+                for row in rows:
+                    key = (row["host"], int(row["port"]))
+                    if key in active:
+                        if row["retired_at"] is not None:
+                            cur.execute(
+                                """
+                                UPDATE ssl_certificates
+                                SET retired_at = NULL
+                                WHERE host = ? AND port = ?
+                                """,
+                                key,
+                            )
+                            reactivated += cur.rowcount
+                    elif row["retired_at"] is None:
+                        cur.execute(
+                            """
+                            UPDATE ssl_certificates
+                            SET retired_at = ?
+                            WHERE host = ? AND port = ? AND retired_at IS NULL
+                            """,
+                            (now, key[0], key[1]),
+                        )
+                        retired += cur.rowcount
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return {"retired": retired, "reactivated": reactivated}
 
     # ----- notifications -----
 
@@ -1189,12 +1509,77 @@ class SQLiteStorage:
             )
             return cur.fetchone()
 
-    def list_systemd_states(self) -> list[sqlite3.Row]:
+    def list_systemd_states(
+        self, *, include_retired: bool = False
+    ) -> list[sqlite3.Row]:
         with self._cursor() as cur:
-            cur.execute(
-                "SELECT * FROM systemd_service_state ORDER BY unit_name"
-            )
+            if include_retired:
+                cur.execute(
+                    "SELECT * FROM systemd_service_state ORDER BY unit_name"
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM systemd_service_state
+                    WHERE retired_at IS NULL
+                    ORDER BY unit_name
+                    """
+                )
             return list(cur.fetchall())
+
+    def reconcile_systemd_units(
+        self, configured_units: set[str] | list[str] | tuple[str, ...]
+    ) -> dict[str, int]:
+        """Retire systemd state rows not in configured unit list; reactivate matches."""
+
+        active = {str(item) for item in configured_units}
+        now = _iso(_utc_now())
+        retired = 0
+        reactivated = 0
+        with self._cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute(
+                    "SELECT unit_name, retired_at FROM systemd_service_state"
+                )
+                rows = list(cur.fetchall())
+                for row in rows:
+                    unit_name = row["unit_name"]
+                    if unit_name in active:
+                        if row["retired_at"] is not None:
+                            cur.execute(
+                                """
+                                UPDATE systemd_service_state
+                                SET retired_at = NULL
+                                WHERE unit_name = ?
+                                """,
+                                (unit_name,),
+                            )
+                            reactivated += cur.rowcount
+                    elif row["retired_at"] is None:
+                        cur.execute(
+                            """
+                            UPDATE systemd_service_state
+                            SET retired_at = ?, active_incident_id = NULL
+                            WHERE unit_name = ? AND retired_at IS NULL
+                            """,
+                            (now, unit_name),
+                        )
+                        if cur.rowcount:
+                            retired += cur.rowcount
+                            cur.execute(
+                                """
+                                UPDATE systemd_incidents
+                                SET status = ?, ended_at = ?, close_reason = ?
+                                WHERE unit_name = ? AND status = 'active'
+                                """,
+                                ("removed", now, "removed", unit_name),
+                            )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return {"retired": retired, "reactivated": reactivated}
 
     def save_systemd_state(
         self,
@@ -1226,8 +1611,8 @@ class SQLiteStorage:
                 INSERT INTO systemd_service_state(
                     unit_name, active_state, sub_state, load_state, unit_file_state,
                     classification, is_failed, consecutive_unhealthy,
-                    active_incident_id, last_checked_at, failure_started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    active_incident_id, last_checked_at, failure_started_at, retired_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(unit_name) DO UPDATE SET
                     active_state=excluded.active_state,
                     sub_state=excluded.sub_state,
@@ -1238,7 +1623,8 @@ class SQLiteStorage:
                     consecutive_unhealthy=excluded.consecutive_unhealthy,
                     active_incident_id=excluded.active_incident_id,
                     last_checked_at=excluded.last_checked_at,
-                    failure_started_at=excluded.failure_started_at
+                    failure_started_at=excluded.failure_started_at,
+                    retired_at=NULL
                 """,
                 (
                     unit_name,
@@ -1803,3 +2189,199 @@ class SQLiteStorage:
                 (_iso(cutoff),),
             )
             return deleted + cur.rowcount
+
+    # ----- reliability: transients, shared infra, repair -----
+
+    def record_transient_failure(
+        self,
+        endpoint_id: str,
+        failed_at: datetime,
+        error_type: Optional[str],
+        error_message: Optional[str],
+        *,
+        classification: Optional[str] = None,
+        consecutive_failures: int = 1,
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO transient_failures(
+                    endpoint_id, failed_at, error_type, error_message,
+                    classification, consecutive_failures
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    endpoint_id,
+                    _iso(failed_at),
+                    error_type,
+                    error_message,
+                    classification,
+                    consecutive_failures,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def open_shared_infra_event(
+        self,
+        *,
+        event_type: str,
+        started_at: datetime,
+        endpoint_ids: list[str],
+        related_services: list[str],
+        classification: Optional[str],
+        summary: str,
+        payload: Optional[dict[str, Any]] = None,
+        window_seconds: Optional[int] = None,
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO shared_infra_events(
+                    event_type, status, started_at, ended_at, window_seconds,
+                    endpoint_ids_json, related_services_json, classification,
+                    summary, payload_json, created_at
+                ) VALUES (?, 'active', ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_type,
+                    _iso(started_at),
+                    window_seconds,
+                    json.dumps(list(endpoint_ids)),
+                    json.dumps(list(related_services)),
+                    classification,
+                    summary,
+                    json.dumps(payload or {}),
+                    _iso(_utc_now()),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def update_shared_infra_event(
+        self,
+        event_id: int,
+        *,
+        endpoint_ids: Optional[list[str]] = None,
+        related_services: Optional[list[str]] = None,
+        summary: Optional[str] = None,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> None:
+        fields: list[str] = []
+        values: list[Any] = []
+        if endpoint_ids is not None:
+            fields.append("endpoint_ids_json = ?")
+            values.append(json.dumps(list(endpoint_ids)))
+        if related_services is not None:
+            fields.append("related_services_json = ?")
+            values.append(json.dumps(list(related_services)))
+        if summary is not None:
+            fields.append("summary = ?")
+            values.append(summary)
+        if payload is not None:
+            fields.append("payload_json = ?")
+            values.append(json.dumps(payload))
+        if not fields:
+            return
+        values.append(event_id)
+        with self._cursor() as cur:
+            cur.execute(
+                f"UPDATE shared_infra_events SET {', '.join(fields)} WHERE id = ?",
+                tuple(values),
+            )
+
+    def resolve_shared_infra_event(
+        self, event_id: int, *, ended_at: Optional[datetime] = None
+    ) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE shared_infra_events
+                SET status = 'resolved', ended_at = ?
+                WHERE id = ?
+                """,
+                (_iso(ended_at or _utc_now()), event_id),
+            )
+
+    def list_shared_infra_events(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        active_only: bool = False,
+    ) -> list[sqlite3.Row]:
+        with self._cursor() as cur:
+            if active_only:
+                cur.execute(
+                    """
+                    SELECT * FROM shared_infra_events
+                    WHERE status = 'active'
+                    ORDER BY started_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM shared_infra_events
+                    ORDER BY started_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                )
+            return list(cur.fetchall())
+
+    def mark_incident_outage_notified(self, incident_id: int) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE incidents
+                SET outage_notification_delivered = 1
+                WHERE id = ?
+                """,
+                (incident_id,),
+            )
+
+    def set_notification_state(self, key: str, value: Any) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO notification_state(key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json=excluded.value_json,
+                    updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(value), _iso(_utc_now())),
+            )
+
+    def get_notification_state(self, key: str) -> Any:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT value_json FROM notification_state WHERE key = ?",
+                (key,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            try:
+                return json.loads(row["value_json"])
+            except (TypeError, json.JSONDecodeError):
+                return None
+
+    def record_repair_audit(
+        self, action: str, *, dry_run: bool, details: dict[str, Any]
+    ) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO repair_audit(action, dry_run, details_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    action,
+                    1 if dry_run else 0,
+                    json.dumps(details),
+                    _iso(_utc_now()),
+                ),
+            )
+            return int(cur.lastrowid)

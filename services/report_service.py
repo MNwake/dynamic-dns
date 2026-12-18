@@ -161,8 +161,34 @@ class ReportService:
                 if row["response_time_ms"] is not None
             ]
             downtime = 0.0
+            confirmed_incidents = []
+            transient_count = 0
             for incident in endpoint_incidents:
-                started = datetime.fromisoformat(incident["started_at"])
+                confirmed = incident["confirmed_down_at"]
+                severity = None
+                try:
+                    severity = incident["severity"]
+                except (KeyError, IndexError):
+                    severity = None
+                is_confirmed = bool(confirmed) or severity == "confirmed"
+                if not is_confirmed:
+                    # Legacy rows without severity: treat as confirmed only if
+                    # confirmed_down_at set; otherwise transient (not downtime).
+                    if confirmed is None and severity is None:
+                        # Pre-reliability incidents: keep historical downtime
+                        # only when they were closed as recovered/removed after
+                        # lasting — still require confirmed_down_at going forward.
+                        transient_count += 1
+                        continue
+                    transient_count += 1
+                    continue
+                confirmed_incidents.append(incident)
+                started = datetime.fromisoformat(
+                    incident["first_failure_at"]
+                    if "first_failure_at" in incident.keys()
+                    and incident["first_failure_at"]
+                    else incident["started_at"]
+                )
                 ended = (
                     datetime.fromisoformat(incident["ended_at"])
                     if incident["ended_at"]
@@ -194,15 +220,68 @@ class ReportService:
                 if delta > expected_interval * 2.5:
                     gap_seconds += delta - expected_interval
 
+            cycle_rows = [
+                row
+                for row in endpoint_checks
+                if (
+                    ("is_cycle_result" not in row.keys())
+                    or row["is_cycle_result"]
+                    or row["is_cycle_result"] is None
+                )
+            ]
+            if not any(
+                "is_cycle_result" in row.keys() and row["is_cycle_result"]
+                for row in endpoint_checks
+            ):
+                cycle_rows = endpoint_checks
+            cycle_successes = sum(1 for row in cycle_rows if row["success"])
+            cycle_count = len(cycle_rows)
+            retries = sum(
+                1
+                for row in endpoint_checks
+                if "attempt_number" in row.keys()
+                and row["attempt_number"]
+                and int(row["attempt_number"]) > 1
+                and not (
+                    "is_cycle_result" in row.keys() and row["is_cycle_result"]
+                )
+            )
+            dns_failures = sum(
+                1
+                for row in endpoint_checks
+                if (row["error_type"] or "") == "dns"
+            )
+            http_failures = sum(
+                1
+                for row in endpoint_checks
+                if (row["error_type"] or "").startswith("http")
+            )
+            monitoring_dns = sum(
+                1
+                for row in endpoint_checks
+                if (row["error_type"] or "") == "monitoring_dns"
+                or (
+                    "monitoring_side_failure" in row.keys()
+                    and row["monitoring_side_failure"]
+                )
+            )
+
             check_success_pct = (
                 (successes / len(endpoint_checks) * 100.0)
                 if endpoint_checks
                 else None
             )
-            estimated_availability_pct = max(
-                0.0,
-                min(100.0, (1.0 - (downtime / window_seconds)) * 100.0),
+            cycle_success_pct = (
+                (cycle_successes / cycle_count * 100.0) if cycle_count else None
             )
+            coverage = max(0.0, window_seconds - gap_seconds)
+            confirmed_uptime = max(0.0, coverage - downtime)
+            verified_availability_pct = (
+                max(0.0, min(100.0, (confirmed_uptime / coverage) * 100.0))
+                if coverage > 0
+                else None
+            )
+            estimated_availability_pct = verified_availability_pct
 
             per_endpoint.append(
                 {
@@ -211,14 +290,29 @@ class ReportService:
                     "successes": successes,
                     "failures": failures,
                     "check_success_pct": check_success_pct,
+                    "cycles": cycle_count,
+                    "cycle_successes": cycle_successes,
+                    "cycle_success_pct": cycle_success_pct,
+                    "retries": retries,
+                    "dns_failures": dns_failures,
+                    "http_failures": http_failures,
+                    "monitoring_dns_failures": monitoring_dns,
                     "estimated_availability_pct": estimated_availability_pct,
+                    "verified_availability_pct": verified_availability_pct,
+                    "confirmed_downtime_seconds": downtime,
+                    "confirmed_uptime_seconds": confirmed_uptime,
+                    "degraded_seconds": 0.0,
+                    "unverified_seconds": 0.0,
                     "downtime_seconds": downtime,
                     "monitoring_gap_seconds": gap_seconds,
+                    "coverage_seconds": coverage,
                     "avg_response_time_ms": (
                         sum(times) / len(times) if times else None
                     ),
                     "p95_response_time_ms": _percentile(times, 95),
-                    "incidents": len(endpoint_incidents),
+                    "max_response_time_ms": max(times) if times else None,
+                    "incidents": len(confirmed_incidents),
+                    "transient_failures": transient_count,
                 }
             )
 
@@ -296,12 +390,76 @@ class ReportService:
         except Exception:  # noqa: BLE001
             pass
 
+        all_times = [
+            float(row["response_time_ms"])
+            for row in checks
+            if row["response_time_ms"] is not None
+        ]
         report = {
             "report_id": window.report_id,
             "local_day": window.local_day.isoformat(),
             "timezone": window.timezone,
             "period_start_utc": window.start_utc.isoformat(),
             "period_end_utc": window.end_utc.isoformat(),
+            "availability": {
+                "confirmed_uptime_seconds": max(
+                    0.0, window_seconds - infra_downtime
+                ),
+                "confirmed_downtime_seconds": infra_downtime,
+                "degraded_seconds": 0.0,
+                "unverified_seconds": 0.0,
+                "gap_seconds": sum(
+                    item.get("monitoring_gap_seconds") or 0 for item in per_endpoint
+                ),
+                "coverage_seconds": window_seconds,
+                "verified_availability_pct": max(
+                    0.0,
+                    min(100.0, (1.0 - (infra_downtime / window_seconds)) * 100.0),
+                ),
+            },
+            "incident_counts": {
+                "confirmed_count": sum(
+                    1
+                    for row in incidents
+                    if row["confirmed_down_at"]
+                    or (
+                        "severity" in row.keys()
+                        and row["severity"] == "confirmed"
+                    )
+                ),
+                "transient_count": sum(
+                    item.get("transient_failures") or 0 for item in per_endpoint
+                ),
+            },
+            "checks": {
+                "raw_attempts": len(checks),
+                "raw_success_rate_pct": (
+                    (
+                        sum(1 for row in checks if row["success"])
+                        / len(checks)
+                        * 100.0
+                    )
+                    if checks
+                    else None
+                ),
+                "cycles": sum(item.get("cycles") or 0 for item in per_endpoint),
+                "cycle_success_rate_pct": None,
+                "retries": sum(item.get("retries") or 0 for item in per_endpoint),
+                "dns_failures": sum(
+                    item.get("dns_failures") or 0 for item in per_endpoint
+                ),
+                "http_failures": sum(
+                    item.get("http_failures") or 0 for item in per_endpoint
+                ),
+                "monitoring_dns_failures": sum(
+                    item.get("monitoring_dns_failures") or 0 for item in per_endpoint
+                ),
+            },
+            "latency": {
+                "avg_ms": (sum(all_times) / len(all_times) if all_times else None),
+                "p95_ms": _percentile(all_times, 95),
+                "max_ms": max(all_times) if all_times else None,
+            },
             "infrastructure": {
                 "endpoint_count": len(per_endpoint),
                 "total_checks": len(checks),
@@ -312,10 +470,10 @@ class ReportService:
                     min(100.0, (1.0 - (infra_downtime / window_seconds)) * 100.0),
                 ),
                 "note": (
-                    "Sum of per-endpoint downtime can exceed infrastructure-wide "
-                    "downtime because overlapping outages are merged for the "
-                    "infrastructure figure. Monitoring gaps are reported separately "
-                    "and are not counted as uptime."
+                    "Availability uses confirmed outage intervals only. "
+                    "DEGRADED/transient DNS failures and monitoring gaps are "
+                    "reported separately and are not counted as downtime. "
+                    "Overlapping outages are merged for infrastructure-wide figures."
                 ),
             },
             "dynamic_dns": {

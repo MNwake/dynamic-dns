@@ -28,8 +28,9 @@ class SoftwareMonitorService:
         *,
         enabled: bool = True,
         packages: Optional[list[str]] = None,
-        command_timeout: float = 15.0,
+        command_timeout: float = 60.0,
         runner: Optional[Callable[[list[str]], subprocess.CompletedProcess[str]]] = None,
+        stale_after_seconds: float = 172800.0,
     ) -> None:
         self.enabled = enabled
         self.packages = packages or [
@@ -41,12 +42,42 @@ class SoftwareMonitorService:
             "sqlite3",
         ]
         self.command_timeout = command_timeout
+        self.stale_after_seconds = stale_after_seconds
         self.runner = runner or self._run
+        self._last_versions: Optional[dict[str, Any]] = None
+        self._last_updates: Optional[dict[str, Any]] = None
+        self._versions_in_flight = False
+        self._updates_in_flight = False
 
     def collect_versions(self) -> dict[str, Any]:
         if not self.enabled:
-            return {"available": False, "reason": "disabled", "items": []}
+            return {"available": False, "reason": "disabled", "items": [], "stale": False}
+        if self._versions_in_flight:
+            return self._with_stale(self._last_versions, reason="in_flight")
+        self._versions_in_flight = True
+        try:
+            return self._collect_versions_inner()
+        finally:
+            self._versions_in_flight = False
 
+    def _with_stale(
+        self, snapshot: Optional[dict[str, Any]], *, reason: str
+    ) -> dict[str, Any]:
+        if snapshot is None:
+            return {
+                "available": False,
+                "reason": reason,
+                "items": [],
+                "stale": True,
+                "timeout_seconds": self.command_timeout,
+            }
+        payload = dict(snapshot)
+        payload["stale"] = True
+        payload["stale_reason"] = reason
+        payload["timeout_seconds"] = self.command_timeout
+        return payload
+
+    def _collect_versions_inner(self) -> dict[str, Any]:
         items: list[dict[str, Any]] = [
             {
                 "name": "python",
@@ -87,18 +118,39 @@ class SoftwareMonitorService:
                 continue
             items.append(self._query_package(pkg))
 
-        return {
+        result = {
             "available": True,
             "collected_at": _utc_now().isoformat(),
             "items": items,
+            "stale": False,
+            "timeout_seconds": self.command_timeout,
         }
+        self._last_versions = result
+        return result
 
     def check_updates_available(self) -> dict[str, Any]:
         """Daily informational check — never apt-get upgrade/install."""
 
         if not self.enabled:
-            return {"available": False, "reason": "disabled"}
+            return {"available": False, "reason": "disabled", "stale": False}
+        if self._updates_in_flight:
+            return self._with_stale(self._last_updates, reason="in_flight")
+        self._updates_in_flight = True
+        try:
+            return self._check_updates_inner()
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "Software update check timed out after %ss; keeping last snapshot",
+                self.command_timeout,
+            )
+            return self._with_stale(self._last_updates, reason="timeout")
+        except Exception as error:  # noqa: BLE001
+            logger.warning("Software update check failed: %s", error)
+            return self._with_stale(self._last_updates, reason="error")
+        finally:
+            self._updates_in_flight = False
 
+    def _check_updates_inner(self) -> dict[str, Any]:
         apt = shutil.which("apt-get")
         if not apt:
             return {
@@ -106,32 +158,38 @@ class SoftwareMonitorService:
                 "reason": "apt_not_found",
                 "updates_available": None,
                 "count": None,
+                "stale": False,
+                "timeout_seconds": self.command_timeout,
             }
 
         # Simulation against local apt cache only — never apt-get update/upgrade.
-        proc = self.runner([apt, "-s", "upgrade"])
+        # Independent of critical monitoring; configurable timeout (default 60s).
+        try:
+            proc = self.runner([apt, "-s", "upgrade"])
+        except subprocess.TimeoutExpired:
+            raise
         if proc is None:
-            return {
-                "available": False,
-                "reason": "apt_query_failed",
-                "updates_available": None,
-                "count": None,
-            }
+            return self._with_stale(self._last_updates, reason="apt_query_failed")
 
         text = (proc.stdout or "") + (proc.stderr or "")
         inst = [line for line in text.splitlines() if line.startswith("Inst ")]
-        return {
+        result = {
             "available": True,
             "collected_at": _utc_now().isoformat(),
             "updates_available": len(inst) > 0,
             "count": len(inst),
             "sample": inst[:20],
             "auto_install": False,
+            "stale": False,
+            "stale_after_seconds": self.stale_after_seconds,
+            "timeout_seconds": self.command_timeout,
             "note": (
                 "Informational only using local apt cache; "
                 "no packages were installed, upgraded, or fetched."
             ),
         }
+        self._last_updates = result
+        return result
 
     def _query_package(self, name: str) -> dict[str, Any]:
         dpkg = shutil.which("dpkg-query")
@@ -174,10 +232,13 @@ class SoftwareMonitorService:
         }
 
     def _run(self, command: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=self.command_timeout,
-            check=False,
-        )
+        try:
+            return subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=self.command_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise

@@ -5,13 +5,17 @@ Cloudflare Dynamic DNS plus host/health monitoring and a read-only Infrastructur
 ## Features
 
 - Cloudflare Dynamic DNS (independent of monitoring)
-- HTTP health checks, SSL certs, read-only systemd observation (configured vs discovered)
+- HTTP health checks with **HEALTHY / DEGRADED / DOWN / UNKNOWN** state machine
+- Immediate in-cycle retries (default 2 at 5s/15s); cycle success does not increment failures
+- DNS diagnostics (system + 1.1.1.1/8.8.8.8); monitoring-side DNS ≠ website downtime
+- Shared infrastructure failure correlation; confirmed incidents only after threshold
+- SSL certs, read-only systemd observation (threshold default 2, startup grace 60s)
 - Host metrics via psutil (CPU consecutive non-blocking samples, mem/swap, disk, net, temps)
 - Raspberry Pi hardware via sysfs/`vcgencmd` (temp/throttle/undervoltage/freq/fan; unavailable ≠ 0)
 - Optional SMART (`smartctl -H`) and Docker CLI monitoring
-- Software versions + daily apt simulation (never auto-install)
+- Software versions + daily apt simulation (never auto-install; default timeout 60s)
 - DB/backup informational monitoring + collector heartbeat
-- Resource alerts with hysteresis through NotificationService
+- Email only for confirmed outages/recoveries (after delivered outage), systemd, SSL, IP, resources
 - SQLite history: collect ~5s, persist ~60s; samples 7d / aggregates 90d / incidents indefinite
 - FastAPI Infrastructure API on `127.0.0.1:8095` (`infrastructure-api.service`) + SSE
 - On-demand centralized logs (journal/nginx/files/optional Docker) — never duplicated into SQLite
@@ -25,6 +29,30 @@ Cloudflare Dynamic DNS plus host/health monitoring and a read-only Infrastructur
 | `websites.service` (other repo) | `127.0.0.1:8003` | Website FastAPI — **separate** |
 
 Status-host Nginx proxies `/api/` and SSE `/api/v1/events` to **8095** with buffering disabled and basic auth. **Public `koesterventures.com` must not expose this API.** Template only: `deploy/nginx-status-api.example.conf` (deploy does not apply live Nginx/DNS).
+
+## Health states & thresholds
+
+| State | Meaning |
+|-------|---------|
+| `HEALTHY` | Cycle successes meet recovery threshold |
+| `DEGRADED` | Failed cycles below `failure_threshold` — **no incident / no email** |
+| `DOWN` | Failed cycles ≥ threshold — one confirmed incident + one outage notify |
+| `UNKNOWN` | Not yet checked — not counted as uptime or downtime |
+
+Defaults (overridable in `endpoints.json` / `monitoring.json`): check interval 60s, timeout 10s, **retries 2** at 5s/15s, **3** failed cycles → DOWN, **2** successes → recover. DEGRADED→HEALTHY is **not** outage recovery. Recovery email only after the outage notification was delivered.
+
+Availability in daily reports uses **confirmed outage intervals** + known coverage (gaps/degraded/unverified reported separately). Soft-retired endpoints (removed from config) stay out of current SSL/inventory lists while history is preserved (schema v4+).
+
+### Incident repair (Pi)
+
+```bash
+# Dry-run (default): list transient/stale/duplicate/retired repairs
+python -m services.incident_repair --db data/monitoring.db
+# Apply explicitly
+python -m services.incident_repair --db data/monitoring.db --apply
+```
+
+Production private configs: update `failure_threshold` / `recovery_threshold` / retries in `endpoints.json`, set `systemd_failure_threshold: 2` and `software.command_timeout_seconds: 60` in `monitoring.json`. Do not commit secrets.
 
 ## Setup
 

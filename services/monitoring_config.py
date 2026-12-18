@@ -24,6 +24,38 @@ class NotificationPrefs:
     systemd_alerts: bool = True
     resource_alerts: bool = True
     daily_report: bool = True
+    outage_reminders: bool = False
+    reminder_cooldown_seconds: int = 3600
+
+
+@dataclass
+class HealthCheckPrefs:
+    retry_count: int = 2
+    retry_delays_seconds: tuple[float, ...] = (5.0, 15.0)
+    retry_jitter_ratio: float = 0.2
+    failure_threshold: int = 3
+    recovery_threshold: int = 2
+
+
+@dataclass
+class DnsDiagnosticPrefs:
+    enabled: bool = True
+    secondary_resolvers: tuple[str, ...] = ("1.1.1.1", "8.8.8.8")
+    enable_diagnostic_http: bool = True
+    timeout_seconds: float = 5.0
+
+
+@dataclass
+class CorrelationPrefs:
+    enabled: bool = True
+    window_seconds: int = 120
+    min_endpoints: int = 2
+
+
+@dataclass
+class SoftwareMonitorPrefs:
+    command_timeout_seconds: float = 60.0
+    stale_after_seconds: float = 172800.0
 
 
 @dataclass
@@ -114,9 +146,14 @@ class MonitoringSettings:
     retention: RetentionPrefs = field(default_factory=RetentionPrefs)
     resource_alerts: ResourceAlertPrefs = field(default_factory=ResourceAlertPrefs)
     logging: LoggingPrefs = field(default_factory=LoggingPrefs)
+    health: HealthCheckPrefs = field(default_factory=HealthCheckPrefs)
+    dns_diagnostics: DnsDiagnosticPrefs = field(default_factory=DnsDiagnosticPrefs)
+    correlation: CorrelationPrefs = field(default_factory=CorrelationPrefs)
+    software: SoftwareMonitorPrefs = field(default_factory=SoftwareMonitorPrefs)
     ssl_check_interval: int = 43200  # 12 hours
     systemd_check_interval: int = 60
-    systemd_failure_threshold: int = 1
+    systemd_failure_threshold: int = 2
+    systemd_startup_grace_seconds: int = 60
     notification_worker_interval: int = 15
     cleanup_interval: int = 3600
     # Independent schedules (seconds)
@@ -171,6 +208,15 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         ),
         daily_report=_as_bool(
             n_raw.get("daily_report", True), "notifications.daily_report"
+        ),
+        outage_reminders=_as_bool(
+            n_raw.get("outage_reminders", False),
+            "notifications.outage_reminders",
+        ),
+        reminder_cooldown_seconds=_as_int(
+            n_raw.get("reminder_cooldown_seconds", 3600),
+            "notifications.reminder_cooldown_seconds",
+            minimum=0,
         ),
     )
 
@@ -264,6 +310,90 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
 
     logging_prefs = _parse_logging_prefs(raw.get("logging"))
 
+    def _as_float(value: Any, name: str, minimum: float = 0.0) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise MonitoringConfigError(f"{name} must be a number")
+        number = float(value)
+        if number < minimum:
+            raise MonitoringConfigError(f"{name} must be >= {minimum}")
+        return number
+
+    h_raw = raw.get("health") or {}
+    if not isinstance(h_raw, dict):
+        raise MonitoringConfigError("health must be an object")
+    retry_delays_raw = h_raw.get("retry_delays_seconds", [5, 15])
+    if not isinstance(retry_delays_raw, list) or not retry_delays_raw:
+        raise MonitoringConfigError("health.retry_delays_seconds must be a non-empty list")
+    health_prefs = HealthCheckPrefs(
+        retry_count=_as_int(h_raw.get("retry_count", 2), "health.retry_count", minimum=0),
+        retry_delays_seconds=tuple(
+            _as_float(item, "health.retry_delays_seconds[]", minimum=0.1)
+            for item in retry_delays_raw
+        ),
+        retry_jitter_ratio=_as_float(
+            h_raw.get("retry_jitter_ratio", 0.2),
+            "health.retry_jitter_ratio",
+            minimum=0.0,
+        ),
+        failure_threshold=_as_int(
+            h_raw.get("failure_threshold", 3), "health.failure_threshold", minimum=1
+        ),
+        recovery_threshold=_as_int(
+            h_raw.get("recovery_threshold", 2), "health.recovery_threshold", minimum=1
+        ),
+    )
+
+    d_raw = raw.get("dns_diagnostics") or {}
+    if not isinstance(d_raw, dict):
+        raise MonitoringConfigError("dns_diagnostics must be an object")
+    resolvers_raw = d_raw.get("secondary_resolvers", ["1.1.1.1", "8.8.8.8"])
+    if not isinstance(resolvers_raw, list) or not resolvers_raw:
+        raise MonitoringConfigError(
+            "dns_diagnostics.secondary_resolvers must be a non-empty list"
+        )
+    dns_prefs = DnsDiagnosticPrefs(
+        enabled=_as_bool(d_raw.get("enabled", True), "dns_diagnostics.enabled"),
+        secondary_resolvers=tuple(str(item) for item in resolvers_raw),
+        enable_diagnostic_http=_as_bool(
+            d_raw.get("enable_diagnostic_http", True),
+            "dns_diagnostics.enable_diagnostic_http",
+        ),
+        timeout_seconds=_as_float(
+            d_raw.get("timeout_seconds", 5),
+            "dns_diagnostics.timeout_seconds",
+            minimum=0.1,
+        ),
+    )
+
+    c_raw = raw.get("correlation") or {}
+    if not isinstance(c_raw, dict):
+        raise MonitoringConfigError("correlation must be an object")
+    correlation_prefs = CorrelationPrefs(
+        enabled=_as_bool(c_raw.get("enabled", True), "correlation.enabled"),
+        window_seconds=_as_int(
+            c_raw.get("window_seconds", 120), "correlation.window_seconds", minimum=1
+        ),
+        min_endpoints=_as_int(
+            c_raw.get("min_endpoints", 2), "correlation.min_endpoints", minimum=2
+        ),
+    )
+
+    s_raw = raw.get("software") or {}
+    if not isinstance(s_raw, dict):
+        raise MonitoringConfigError("software must be an object")
+    software_prefs = SoftwareMonitorPrefs(
+        command_timeout_seconds=_as_float(
+            s_raw.get("command_timeout_seconds", 60),
+            "software.command_timeout_seconds",
+            minimum=1.0,
+        ),
+        stale_after_seconds=_as_float(
+            s_raw.get("stale_after_seconds", 172800),
+            "software.stale_after_seconds",
+            minimum=1.0,
+        ),
+    )
+
     return MonitoringSettings(
         notifications=notifications,
         certificate_thresholds_days=threshold_vals,
@@ -274,6 +404,10 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
         retention=retention,
         resource_alerts=resource_alerts,
         logging=logging_prefs,
+        health=health_prefs,
+        dns_diagnostics=dns_prefs,
+        correlation=correlation_prefs,
+        software=software_prefs,
         ssl_check_interval=_as_int(
             raw.get("ssl_check_interval", 43200), "ssl_check_interval", minimum=1
         ),
@@ -283,9 +417,14 @@ def parse_monitoring_settings(raw: Any) -> MonitoringSettings:
             minimum=1,
         ),
         systemd_failure_threshold=_as_int(
-            raw.get("systemd_failure_threshold", 1),
+            raw.get("systemd_failure_threshold", 2),
             "systemd_failure_threshold",
             minimum=1,
+        ),
+        systemd_startup_grace_seconds=_as_int(
+            raw.get("systemd_startup_grace_seconds", 60),
+            "systemd_startup_grace_seconds",
+            minimum=0,
         ),
         notification_worker_interval=_as_int(
             raw.get("notification_worker_interval", 15),

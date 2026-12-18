@@ -27,6 +27,7 @@ from api.serializers import (
     row_to_dict,
     sanitize,
     service_dict,
+    shared_infra_event_dict,
     systemd_incident_dict,
 )
 from api.sse import EventBroker, STALE_AFTER_SECONDS, event_stream
@@ -236,6 +237,25 @@ def create_app(
         backups = store.get_server_snapshot("backup")
 
         endpoint_counts = count_endpoint_health(endpoint_payloads)
+        confirmed_active = [
+            row
+            for row in active
+            if row["confirmed_down_at"]
+            or (
+                "severity" in row.keys()
+                and row["severity"] == "confirmed"
+            )
+        ]
+        shared_events = []
+        try:
+            shared_events = [
+                shared_infra_event_dict(row)
+                for row in store.list_shared_infra_events(
+                    limit=20, active_only=True
+                )
+            ]
+        except Exception:  # noqa: BLE001
+            shared_events = []
         return sanitize(
             {
                 "generated_at": _utc_now().isoformat(),
@@ -246,7 +266,15 @@ def create_app(
                 },
                 "counts": {
                     **endpoint_counts,
-                    "active_incidents": len(active),
+                    "endpoints_down": endpoint_counts.get(
+                        "endpoints_unhealthy", 0
+                    ),
+                    "active_incidents": len(confirmed_active),
+                    "active_confirmed_incidents": len(confirmed_active),
+                    "open_transient_failures": max(
+                        0, len(active) - len(confirmed_active)
+                    ),
+                    "shared_infra_events_active": len(shared_events),
                     "services": len(services),
                     "services_failed": sum(1 for s in services if s.get("is_failed")),
                     "certificates": len(certificates),
@@ -260,7 +288,8 @@ def create_app(
                 "endpoints": endpoint_payloads,
                 "services": services,
                 "certificates": certificates,
-                "active_incidents": [incident_dict(row) for row in active],
+                "active_incidents": [incident_dict(row) for row in confirmed_active],
+                "shared_infra_events": shared_events,
             }
         )
 
@@ -445,7 +474,7 @@ def create_app(
     @app.get("/api/v1/endpoints/{endpoint_id}")
     def get_endpoint(endpoint_id: str):
         store = get_storage()
-        ep = store.get_endpoint(endpoint_id)
+        ep = store.get_endpoint(endpoint_id, include_retired=False)
         if ep is None:
             raise HTTPException(status_code=404, detail="Endpoint not found")
         return endpoint_summary(ep, store.get_endpoint_health(endpoint_id))
@@ -458,7 +487,8 @@ def create_app(
         limit: int = Query(200),
     ):
         store = get_storage()
-        if store.get_endpoint(endpoint_id) is None:
+        # History remains available for retired endpoints.
+        if store.get_endpoint(endpoint_id, include_retired=True) is None:
             raise HTTPException(status_code=404, detail="Endpoint not found")
         limit = _clamp_limit(limit, default=200, maximum=1000)
         end_dt = _parse_dt(end, _utc_now())
@@ -523,6 +553,27 @@ def create_app(
         store = get_storage()
         return {
             "items": [certificate_dict(row) for row in store.list_certificates()]
+        }
+
+    @app.get("/api/v1/infra-events")
+    def list_infra_events(
+        limit: int = Query(50),
+        offset: int = Query(0),
+        active_only: bool = Query(False),
+    ):
+        store = get_storage()
+        limit = _clamp_limit(limit)
+        offset = max(0, offset)
+        try:
+            rows = store.list_shared_infra_events(
+                limit=limit, offset=offset, active_only=active_only
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.error("infra-events failed: %s", error)
+            rows = []
+        return {
+            "count": len(rows),
+            "items": [shared_infra_event_dict(row) for row in rows],
         }
 
     @app.get("/api/v1/incidents")
